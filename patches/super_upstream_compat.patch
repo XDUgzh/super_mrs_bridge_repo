@@ -1,0 +1,256 @@
+diff --git a/mission_planner/Apps/ros1_waypoint_mission.cpp b/mission_planner/Apps/ros1_waypoint_mission.cpp
+index 7ed9c24..4daea5e 100644
+--- a/mission_planner/Apps/ros1_waypoint_mission.cpp
++++ b/mission_planner/Apps/ros1_waypoint_mission.cpp
+@@ -8,7 +8,12 @@
+  * Test code:
+  *      roslaunch simulator test_env.launch
+  * */
+-#define BACKWARD_HAS_DW 1
++#ifndef BACKWARD_HAS_DW
++#define BACKWARD_HAS_DW 0
++#endif
++#ifndef BACKWARD_HAS_BACKTRACE_SYMBOL
++#define BACKWARD_HAS_BACKTRACE_SYMBOL 1
++#endif
+ #include "utils/backward.hpp"
+ namespace backward{
+     backward::SignalHandling sh;
+@@ -29,4 +34,3 @@ int main(int argc, char **argv) {
+     ros::waitForShutdown();
+     return 0;
+ }
+-
+diff --git a/mission_planner/CMakeLists.txt b/mission_planner/CMakeLists.txt
+index f3a0d27..251dc36 100755
+--- a/mission_planner/CMakeLists.txt
++++ b/mission_planner/CMakeLists.txt
+@@ -21,7 +21,11 @@ find_package(catkin REQUIRED COMPONENTS
+         )
+ find_package(Eigen3 REQUIRED)
+ find_package(PCL REQUIRED)
+-find_package(yaml-cpp REQUIRED)
++find_package(yaml-cpp QUIET)
++find_package(PkgConfig REQUIRED)
++if(NOT yaml-cpp_FOUND)
++  pkg_check_modules(YAML_CPP REQUIRED yaml-cpp)
++endif()
+ catkin_package(
+         INCLUDE_DIRS include
+         LIBRARIES
+@@ -36,15 +40,24 @@ include_directories(
+         ${catkin_INCLUDE_DIRS}
+         ${Eigen3_INCLUDE_DIRS}
+         ${PCL_INCLUDE_DIRS}
++        ${YAML_CPP_INCLUDE_DIRS}
+ )
+ 
+ set(THIRD_PARTY
+         ${catkin_LIBRARIES}
+         ${PCL_LIBRARIES}
+-        yaml-cpp
+-        -ldw
+         )
+ 
++if(TARGET yaml-cpp)
++  list(APPEND THIRD_PARTY yaml-cpp)
++elseif(TARGET yaml-cpp::yaml-cpp)
++  list(APPEND THIRD_PARTY yaml-cpp::yaml-cpp)
++elseif(YAML_CPP_LIBRARIES)
++  list(APPEND THIRD_PARTY ${YAML_CPP_LIBRARIES})
++else()
++  list(APPEND THIRD_PARTY yaml-cpp)
++endif()
++
+ add_executable(waypoint_mission
+         Apps/ros1_waypoint_mission.cpp
+         )
+diff --git a/mission_planner/include/utils/backward.hpp b/mission_planner/include/utils/backward.hpp
+index 5fd102b..3bab716 100755
+--- a/mission_planner/include/utils/backward.hpp
++++ b/mission_planner/include/utils/backward.hpp
+@@ -190,7 +190,7 @@
+ #elif BACKWARD_HAS_BACKTRACE_SYMBOL == 1
+ #else
+ #undef BACKWARD_HAS_DW
+-#define BACKWARD_HAS_DW 1
++#define BACKWARD_HAS_DW 0
+ #undef BACKWARD_HAS_BFD
+ #define BACKWARD_HAS_BFD 0
+ #undef BACKWARD_HAS_DWARF
+diff --git a/rog_map/CMakeLists.txt b/rog_map/CMakeLists.txt
+index 4118cc7..60368d2 100755
+--- a/rog_map/CMakeLists.txt
++++ b/rog_map/CMakeLists.txt
+@@ -37,7 +37,11 @@ find_package(catkin REQUIRED COMPONENTS
+ )
+ find_package(Eigen3 REQUIRED)
+ find_package(PCL REQUIRED)
+-find_package(yaml-cpp REQUIRED)
++find_package(yaml-cpp QUIET)
++find_package(PkgConfig REQUIRED)
++if(NOT yaml-cpp_FOUND)
++  pkg_check_modules(YAML_CPP REQUIRED yaml-cpp)
++endif()
+ 
+ catkin_package(
+         INCLUDE_DIRS include
+@@ -53,18 +57,27 @@ include_directories(
+         ${catkin_INCLUDE_DIRS}
+         ${Eigen3_INCLUDE_DIRS}
+         ${PCL_INCLUDE_DIRS}
++        ${YAML_CPP_INCLUDE_DIRS}
+ )
+ 
+ set(THIRD_PARTY
+         ${catkin_LIBRARIES}
+         ${PCL_LIBRARIES}
+-        -ldw
+-        yaml-cpp
+ )
+ 
++if(TARGET yaml-cpp)
++  list(APPEND THIRD_PARTY yaml-cpp)
++elseif(TARGET yaml-cpp::yaml-cpp)
++  list(APPEND THIRD_PARTY yaml-cpp::yaml-cpp)
++elseif(YAML_CPP_LIBRARIES)
++  list(APPEND THIRD_PARTY ${YAML_CPP_LIBRARIES})
++else()
++  list(APPEND THIRD_PARTY yaml-cpp)
++endif()
++
+ file(GLOB_RECURSE srcs CONFIGURE_DEPENDS src/*.cpp include/*.h include/*.hpp include/*.cpp)
+ add_library(rog_map STATIC ${srcs})
+ 
+ target_include_directories(rog_map PUBLIC include)
+ target_link_libraries(rog_map PUBLIC
+-        ${THIRD_PARTY})
+\ No newline at end of file
++        ${THIRD_PARTY})
+diff --git a/super_planner/Apps/fsm_node_ros1.cpp b/super_planner/Apps/fsm_node_ros1.cpp
+index b729044..ffa3bab 100755
+--- a/super_planner/Apps/fsm_node_ros1.cpp
++++ b/super_planner/Apps/fsm_node_ros1.cpp
+@@ -27,7 +27,12 @@
+  * Test code:
+  *      roslaunch simulator test_env.launch
+  * */
+-#define BACKWARD_HAS_DW 1
++#ifndef BACKWARD_HAS_DW
++#define BACKWARD_HAS_DW 0
++#endif
++#ifndef BACKWARD_HAS_BACKTRACE_SYMBOL
++#define BACKWARD_HAS_BACKTRACE_SYMBOL 1
++#endif
+ 
+ #include "utils/header/backward.hpp"
+ 
+@@ -70,4 +75,3 @@ int main(int argc, char **argv) {
+     ros::waitForShutdown();
+     return 0;
+ }
+-
+diff --git a/super_planner/CMakeLists.txt b/super_planner/CMakeLists.txt
+index 226f253..13013d5 100755
+--- a/super_planner/CMakeLists.txt
++++ b/super_planner/CMakeLists.txt
+@@ -32,10 +32,13 @@ find_package(catkin REQUIRED COMPONENTS
+         visualization_msgs
+         message_filters
+         rog_map
+-        yaml-cpp
+         tf
+ )
+-find_package(yaml-cpp REQUIRED)
++find_package(yaml-cpp QUIET)
++find_package(PkgConfig REQUIRED)
++if(NOT yaml-cpp_FOUND)
++  pkg_check_modules(YAML_CPP REQUIRED yaml-cpp)
++endif()
+ find_package(Boost REQUIRED COMPONENTS system filesystem regex iostreams)
+ find_package(Eigen3 REQUIRED)
+ find_package(PCL REQUIRED)
+@@ -53,6 +56,7 @@ include_directories(
+         ${catkin_INCLUDE_DIRS}
+         ${Eigen3_INCLUDE_DIRS}
+         ${PCL_INCLUDE_DIRS}
++        ${YAML_CPP_INCLUDE_DIRS}
+ )
+ 
+ 
+@@ -60,11 +64,18 @@ set(THIRD_PARTY
+         ${catkin_LIBRARIES}
+         ${PCL_LIBRARIES}
+         ${Boost_LIBRARIES}
+-        #        super_planner
+-        yaml-cpp
+-        -ldw
+ )
+ 
++if(TARGET yaml-cpp)
++  list(APPEND THIRD_PARTY yaml-cpp)
++elseif(TARGET yaml-cpp::yaml-cpp)
++  list(APPEND THIRD_PARTY yaml-cpp::yaml-cpp)
++elseif(YAML_CPP_LIBRARIES)
++  list(APPEND THIRD_PARTY ${YAML_CPP_LIBRARIES})
++else()
++  list(APPEND THIRD_PARTY yaml-cpp)
++endif()
++
+ file(GLOB_RECURSE srcs CONFIGURE_DEPENDS src/*.cpp include/*.h include/*.hpp)
+ add_library(super STATIC ${srcs})
+ target_include_directories(super PUBLIC
+diff --git a/super_planner/include/utils/header/backward.hpp b/super_planner/include/utils/header/backward.hpp
+index 5fd102b..3bab716 100755
+--- a/super_planner/include/utils/header/backward.hpp
++++ b/super_planner/include/utils/header/backward.hpp
+@@ -190,7 +190,7 @@
+ #elif BACKWARD_HAS_BACKTRACE_SYMBOL == 1
+ #else
+ #undef BACKWARD_HAS_DW
+-#define BACKWARD_HAS_DW 1
++#define BACKWARD_HAS_DW 0
+ #undef BACKWARD_HAS_BFD
+ #define BACKWARD_HAS_BFD 0
+ #undef BACKWARD_HAS_DWARF
+diff --git a/super_planner/src/super_core/fsm.cpp b/super_planner/src/super_core/fsm.cpp
+index 5991dfd..17f5404 100755
+--- a/super_planner/src/super_core/fsm.cpp
++++ b/super_planner/src/super_core/fsm.cpp
+@@ -188,9 +188,33 @@ namespace fsm {
+             click_point.z() = cfg_.click_height;
+         }
+ 
+-        if (planner_ptr_->getMap()->getNearestInfCellNot(GridType::OCCUPIED, click_point, gi_.goal_p, 3.0)) {
+-            cout << GREEN << " -- [Fsm] Get goal at " << RESET << gi_.goal_p.transpose() << endl;
+-        } else {
++        const double search_radii[] = {3.0, 5.0, 8.0};
++        const double z_offsets[] = {0.0, -0.5, 0.5, -1.0, 1.0};
++        bool found_goal = false;
++        Vec3f snapped_goal;
++        Vec3f query_point = click_point;
++
++        for (const double z_offset : z_offsets) {
++            query_point = click_point;
++            query_point.z() += z_offset;
++
++            for (const double radius : search_radii) {
++                if (planner_ptr_->getMap()->getNearestInfCellNot(
++                        GridType::OCCUPIED, query_point, snapped_goal, radius)) {
++                    gi_.goal_p = snapped_goal;
++                    found_goal = true;
++                    cout << GREEN << " -- [Fsm] Get goal at " << RESET << gi_.goal_p.transpose()
++                         << " from click " << query_point.transpose() << " with radius " << radius << endl;
++                    break;
++                }
++            }
++
++            if (found_goal) {
++                break;
++            }
++        }
++
++        if (!found_goal) {
+             fmt::print(fg(fmt::color::indian_red), "Goal is deeply occupied, skip this goal.\n");
+             return;
+         }

@@ -1,0 +1,50 @@
+# Bridge config for running the official SUPER FSM/ROG-Map stack on top of MRS.
+# The planner owns obstacle avoidance. This bridge only adapts SUPER outputs to
+# MRS trajectory/reference services.
+uav_name: uav1
+world_frame: uav1/gps_baro_origin
+cmd_topic: /planning/pos_cmd
+direct_goal_topic: /planning/click_goal
+odom_topic: /uav1/estimation_manager/odom_main
+reference_service: /uav1/control_manager/reference
+hover_service: /uav1/control_manager/hover
+status_topic: /super_mrs_bridge/blocked
+cloud_topic: /uav1/pcl_filter_mid360/points_processed
+
+send_rate_hz: 50.0
+command_timeout: 0.15
+min_altitude: 0.3
+max_altitude: 5.0
+reference_z_override: .nan
+max_reference_step: 0.60
+max_horizontal_reference_step: 0.60
+max_vertical_reference_step: 0.10
+
+# Do not add a second obstacle-avoidance policy in the bridge. SUPER already
+# plans against ROG-Map and publishes committed/backup trajectories.
+obstacle_guard_enabled: false
+request_hover_on_blocked: true
+require_obstacle_cloud: false
+obstacle_clearance: 0.8
+obstacle_vertical_margin: 0.6
+obstacle_min_world_z: 0.3
+obstacle_min_hits_per_bin: 2
+obstacle_bin_size: 0.3
+obstacle_near_strict_distance: 2.0
+obstacle_near_min_hits_per_bin: 3
+max_cloud_points: 1500
+max_cloud_age: 0.50
+require_odom: true
+
+fallback_direct_goal_enabled: false
+direct_goal_timeout: 30.0
+min_super_command_step: 0.10
+dry_run: false
+
+# Prefer loading the official polynomial trajectory into MRS as a trajectory.
+poly_traj_delivery: trajectory_reference
+trajectory_fly_now: true
+start_tracking_after_load: false
+fallback_to_stream_on_trajectory_reject: false
+min_stream_restart_interval: 0.20
+poly_requires_recent_direct_goal: false

@@ -1,0 +1,5 @@
+mavlink_config:
+  use_tcp: true
+
+extra_resource_paths:
+  - /home/gzh/workspace/src/mrs_uav_custom_models

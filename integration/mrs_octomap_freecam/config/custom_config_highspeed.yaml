@@ -1,0 +1,112 @@
+# High-speed custom config for SUPER dual-trajectory forest flight
+# Uses MpcTracker for high-speed forest flight.
+
+mrs_uav_managers:
+
+  constraint_manager:
+    constraints: [
+      "slow",
+      "medium",
+      "fast",
+      "superfast",
+      "forest5",
+    ]
+
+    allowed_constraints:
+      gps_baro: ["slow", "medium", "fast", "superfast", "forest5"]
+
+    default_constraints:
+      gps_baro: "forest5"
+
+    forest5:
+
+      horizontal:
+        speed: 2.0
+        acceleration: 1.5
+        jerk: 12.0
+        snap: 12.0
+
+      vertical:
+
+        ascending:
+          speed: 1.2
+          acceleration: 0.8
+          jerk: 8.0
+          snap: 8.0
+
+        descending:
+          speed: 1.0
+          acceleration: 0.8
+          jerk: 8.0
+          snap: 8.0
+
+      heading:
+        speed: 0.7
+        acceleration: 0.7
+        jerk: 8.0
+        snap: 8.0
+
+      angular_speed:
+        roll: 60.0
+        pitch: 60.0
+        yaw: 10.0
+
+      tilt: 40.0
+
+  control_manager:
+    # The stock private list omits LineTracker, so ControlManager never loads it
+    # unless this list is explicitly overridden.
+    mrs_trackers: [
+      "NullTracker",
+      "MpcTracker",
+      "LandoffTracker",
+      "LineTracker",
+      "JoyTracker",
+      "SpeedTracker",
+      "MidairActivationTracker",
+    ]
+
+    obstacle_bumper:
+      enabled: false
+
+  estimation_manager:
+    state_estimators: [
+      "gps_baro",
+    ]
+    initial_state_estimator: "gps_baro"
+    agl_height_estimator: ""
+
+  uav_manager:
+    takeoff:
+      after_takeoff:
+        controller: "Se3Controller"
+        tracker: "MpcTracker"
+        constraints: "forest5"
+
+    midair_activation:
+      after_activation:
+        controller: "Se3Controller"
+        tracker: "MpcTracker"
+        constraints: "forest5"
+
+mrs_uav_trackers:
+
+  mpc_tracker:
+    collision_avoidance:
+      enabled: false
+      enabled_passively: false
+    braking:
+      q_vel_braking: 0.0
+      enabled: false
+
+  line_tracker:
+    tracker_loop_rate: 100
+    horizontal_tracker:
+      horizontal_speed: 2.0
+      horizontal_acceleration: 1.5
+    vertical_tracker:
+      vertical_speed: 1.0
+      vertical_acceleration: 0.8
+    heading_tracker:
+      heading_gain: 1.2
+      heading_rate: 0.8

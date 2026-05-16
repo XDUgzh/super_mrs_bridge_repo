@@ -1,0 +1,10 @@
+build/
+devel/
+logs/
+log/
+.catkin_tools/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.swp

@@ -1,0 +1,13 @@
+lidar3d:
+
+  keep_organized: false
+
+  downsampling:
+    row_step: 1
+    col_step: 2
+
+  clip:
+    range:
+      use: true
+      min: 0.25
+      max: 40

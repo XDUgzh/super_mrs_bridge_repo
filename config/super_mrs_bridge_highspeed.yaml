@@ -1,0 +1,43 @@
+# super_mrs_bridge high-speed config - removes speed clamps for >15 m/s flight
+uav_name: uav1
+world_frame: uav1/gps_baro_origin
+cmd_topic: /planning/pos_cmd
+direct_goal_topic: /planning/click_goal
+odom_topic: /uav1/estimation_manager/odom_main
+reference_service: /uav1/control_manager/reference
+hover_service: /uav1/control_manager/hover
+status_topic: /super_mrs_bridge/blocked
+cloud_topic: /uav1/os_cloud_nodelet/points
+
+# High-speed settings
+send_rate_hz: 50.0             # Increased from 10 → 50 Hz for responsive tracking
+command_timeout: 0.1           # Reduced from 0.35 → 0.1 s for low-latency commands
+min_altitude: 0.0              # Allow ground-level references in the 3D flight band.
+max_altitude: 6.0              # Keep references under the canopy.
+reference_z_override: .nan     # DISABLED - allow 3D flight at SUPER's commanded altitude
+max_reference_step: 0.60       # Total per-reference displacement limit for streamed trajectories.
+max_horizontal_reference_step: 0.70  # Gives margin above 5 m/s at the 20 Hz trajectory sample rate.
+max_vertical_reference_step: 0.10    # Keep climbs/descents gentle enough for MRS attitude limits.
+obstacle_guard_enabled: true   # Do not stream references through occupied cloud cells.
+request_hover_on_blocked: false # In 5 m/s direct-reference mode, let the mission manager retry instead of forcing hover.
+require_obstacle_cloud: true   # Fail closed: no point cloud means no high-speed command.
+obstacle_clearance: 0.8        # Restore margin after trunk collision at the more aggressive 0.5 m setting.
+obstacle_vertical_margin: 0.8  # Keep trunk-height checks while reducing false positives above/below the 1.5m layer.
+obstacle_min_world_z: 0.3      # Keep low trunk returns while still filtering the ground below 0.8 m flight references.
+obstacle_min_hits_per_bin: 2   # Detect sparse trunk returns instead of filtering them as noise.
+obstacle_bin_size: 0.3         # Use finer along-track bins so narrow trunks remain detectable.
+obstacle_near_strict_distance: 2.0
+obstacle_near_min_hits_per_bin: 3
+max_cloud_points: 1500
+max_cloud_age: 0.35
+require_odom: true
+fallback_direct_goal_enabled: false  # Disable fallback - trust SUPER commands
+direct_goal_timeout: 3.0
+min_super_command_step: 0.5    # Increased from 0.25 → 0.5 m
+dry_run: false
+poly_traj_delivery: stream_reference
+trajectory_fly_now: true
+start_tracking_after_load: false
+fallback_to_stream_on_trajectory_reject: true
+min_stream_restart_interval: 1.0
+poly_requires_recent_direct_goal: true

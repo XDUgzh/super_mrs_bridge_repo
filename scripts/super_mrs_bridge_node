@@ -1,0 +1,794 @@
+#!/usr/bin/env python3
+import math
+import threading
+
+import rospy
+import rosservice
+from geometry_msgs.msg import Point, PoseStamped
+from mrs_msgs.msg import Reference
+from mrs_msgs.srv import ReferenceStampedSrv, ReferenceStampedSrvRequest, TrajectoryReferenceSrv, TrajectoryReferenceSrvRequest
+from nav_msgs.msg import Odometry
+from quadrotor_msgs.msg import PositionCommand, PolynomialTrajectory
+from sensor_msgs.msg import PointCloud2
+import sensor_msgs.point_cloud2 as pc2
+from std_msgs.msg import Bool
+from std_srvs.srv import Trigger
+import tf2_ros
+
+
+class SuperMrsBridge:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.uav_name = rospy.get_param("~uav_name", "uav1")
+        self.world_frame = rospy.get_param("~world_frame", f"{self.uav_name}/world_origin")
+        self.cmd_topic = rospy.get_param("~cmd_topic", "/planning/pos_cmd")
+        self.poly_traj_topic = rospy.get_param("~poly_traj_topic", "/planning_cmd/poly_traj")
+        self.direct_goal_topic = rospy.get_param("~direct_goal_topic", "/planning/click_goal")
+        self.odom_topic = rospy.get_param("~odom_topic", f"/{self.uav_name}/hw_api/odometry")
+        self.reference_service = rospy.get_param(
+            "~reference_service", f"/{self.uav_name}/control_manager/reference"
+        )
+        self.trajectory_reference_service = rospy.get_param(
+            "~trajectory_reference_service", f"/{self.uav_name}/control_manager/trajectory_reference"
+        )
+        self.start_trajectory_tracking_service = rospy.get_param(
+            "~start_trajectory_tracking_service",
+            f"/{self.uav_name}/control_manager/start_trajectory_tracking",
+        )
+        self.hover_service = rospy.get_param(
+            "~hover_service", f"/{self.uav_name}/control_manager/hover"
+        )
+        self.status_topic = rospy.get_param("~status_topic", "/super_mrs_bridge/blocked")
+        self.cloud_topic = rospy.get_param(
+            "~cloud_topic", f"/{self.uav_name}/pcl_filter_mid360/points_processed"
+        )
+        self.send_rate_hz = float(rospy.get_param("~send_rate_hz", 10.0))
+        self.command_timeout = float(rospy.get_param("~command_timeout", 0.35))
+        self.min_altitude = float(rospy.get_param("~min_altitude", 0.35))
+        self.max_altitude = float(rospy.get_param("~max_altitude", 0.0))
+        self.reference_z_override = float(rospy.get_param("~reference_z_override", float("nan")))
+        self.max_reference_step = float(rospy.get_param("~max_reference_step", 2.0))
+        self.max_horizontal_reference_step = float(
+            rospy.get_param("~max_horizontal_reference_step", self.max_reference_step)
+        )
+        self.max_vertical_reference_step = float(
+            rospy.get_param("~max_vertical_reference_step", self.max_reference_step)
+        )
+        self.obstacle_guard_enabled = bool(rospy.get_param("~obstacle_guard_enabled", True))
+        self.request_hover_on_blocked = bool(rospy.get_param("~request_hover_on_blocked", True))
+        self.require_obstacle_cloud = bool(rospy.get_param("~require_obstacle_cloud", True))
+        self.obstacle_clearance = float(rospy.get_param("~obstacle_clearance", 0.8))
+        self.obstacle_vertical_margin = float(rospy.get_param("~obstacle_vertical_margin", 1.2))
+        self.obstacle_min_world_z = float(rospy.get_param("~obstacle_min_world_z", 0.3))
+        self.obstacle_min_hits_per_bin = int(rospy.get_param("~obstacle_min_hits_per_bin", 2))
+        self.obstacle_bin_size = float(rospy.get_param("~obstacle_bin_size", 0.3))
+        self.obstacle_near_strict_distance = float(
+            rospy.get_param("~obstacle_near_strict_distance", 2.0)
+        )
+        self.obstacle_near_min_hits_per_bin = int(
+            rospy.get_param("~obstacle_near_min_hits_per_bin", 3)
+        )
+        self.max_cloud_points = int(rospy.get_param("~max_cloud_points", 6000))
+        self.min_self_radius = float(rospy.get_param("~min_self_radius", 0.8))
+        self.max_cloud_age = float(rospy.get_param("~max_cloud_age", 0.35))
+        self.require_odom = bool(rospy.get_param("~require_odom", True))
+        self.fallback_direct_goal_enabled = bool(
+            rospy.get_param("~fallback_direct_goal_enabled", True)
+        )
+        self.direct_goal_timeout = float(rospy.get_param("~direct_goal_timeout", 2.5))
+        self.poly_requires_recent_direct_goal = bool(
+            rospy.get_param("~poly_requires_recent_direct_goal", True)
+        )
+        self.min_super_command_step = float(rospy.get_param("~min_super_command_step", 0.25))
+        self.dry_run = bool(rospy.get_param("~dry_run", False))
+        self.traj_sample_dt = float(rospy.get_param("~traj_sample_dt", 0.05))
+        self.min_stream_restart_interval = float(
+            rospy.get_param("~min_stream_restart_interval", 1.0)
+        )
+        self.use_poly_traj = bool(rospy.get_param("~use_poly_traj", True))
+        self.poly_traj_delivery = rospy.get_param("~poly_traj_delivery", "trajectory_reference")
+        self.trajectory_fly_now = bool(rospy.get_param("~trajectory_fly_now", True))
+        self.start_tracking_after_load = bool(
+            rospy.get_param("~start_tracking_after_load", False)
+        )
+        self.fallback_to_stream_on_trajectory_reject = bool(
+            rospy.get_param("~fallback_to_stream_on_trajectory_reject", True)
+        )
+
+        self.latest_cmd = None
+        self.latest_cmd_time = None
+        self.latest_poly_traj = None
+        self.latest_poly_traj_time = None
+        self.latest_poly_traj_seq = 0
+        self.latest_direct_goal = None
+        self.latest_direct_goal_time = None
+        self.latest_odom = None
+        self.latest_cloud_points = None
+        self.latest_cloud_stamp = None
+        self.reference_proxy = None
+        self.traj_ref_proxy = None
+        self.start_tracking_proxy = None
+        self.hover_proxy = None
+        self.hover_requested = False
+        self.last_poly_traj_seq = -1
+        self.stream_points = []
+        self.stream_index = 0
+        self.stream_next_time = rospy.Time(0)
+        self.stream_start_time = rospy.Time(0)
+        self.stream_input_id = -1
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
+        self.blocked_pub = rospy.Publisher(self.status_topic, Bool, queue_size=1, latch=True)
+
+        rospy.Subscriber(self.cmd_topic, PositionCommand, self.command_callback, queue_size=20)
+        rospy.Subscriber(self.poly_traj_topic, PolynomialTrajectory, self.poly_traj_callback, queue_size=5)
+        rospy.Subscriber(self.direct_goal_topic, PoseStamped, self.direct_goal_callback, queue_size=5)
+        rospy.Subscriber(self.odom_topic, Odometry, self.odom_callback, queue_size=20)
+        rospy.Subscriber(self.cloud_topic, PointCloud2, self.cloud_callback, queue_size=1)
+        rospy.loginfo(
+            "super_mrs_bridge subscribes cmd=%s poly=%s odom=%s cloud=%s, sends traj_ref=%s frame=%s",
+            self.cmd_topic, self.poly_traj_topic, self.odom_topic, self.cloud_topic,
+            self.trajectory_reference_service, self.world_frame,
+        )
+        rospy.loginfo(
+            "SUPER polynomial trajectory delivery=%s fly_now=%s start_after_load=%s stream_fallback=%s",
+            self.poly_traj_delivery,
+            self.trajectory_fly_now,
+            self.start_tracking_after_load,
+            self.fallback_to_stream_on_trajectory_reject,
+        )
+
+    def publish_blocked(self, blocked):
+        self.blocked_pub.publish(Bool(data=bool(blocked)))
+
+    @staticmethod
+    def is_finite_command(cmd):
+        values = [cmd.position.x, cmd.position.y, cmd.position.z, cmd.yaw]
+        return all(math.isfinite(v) for v in values)
+
+    def effective_reference_z(self, cmd):
+        if math.isfinite(self.reference_z_override):
+            return self.reference_z_override
+        return cmd.position.z
+
+    def passes_altitude_gate(self, cmd):
+        ref_z = self.effective_reference_z(cmd)
+        if ref_z < self.min_altitude:
+            return False
+        if self.max_altitude > 0.0 and ref_z > self.max_altitude:
+            return False
+        return True
+
+    @staticmethod
+    def distance_xyz(a, b):
+        dx = a.x - b.x; dy = a.y - b.y; dz = a.z - b.z
+        return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+    @staticmethod
+    def distance_xy(a, b):
+        dx = a.x - b.x; dy = a.y - b.y
+        return math.sqrt(dx * dx + dy * dy)
+
+    @staticmethod
+    def yaw_from_quaternion(q):
+        return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+    def passes_step_gate(self, cmd, odom):
+        if self.max_reference_step <= 0.0:
+            return True
+        if odom is None:
+            return not self.require_odom
+        return self.distance_xyz(cmd.position, odom.pose.pose.position) <= self.max_reference_step
+
+    def sanitize_reference_altitude(self, req):
+        if math.isfinite(self.reference_z_override):
+            req.reference.position.z = self.reference_z_override
+        z = req.reference.position.z
+        if not math.isfinite(z):
+            return False
+        if z < self.min_altitude:
+            return False
+        if self.max_altitude > 0.0 and z > self.max_altitude:
+            return False
+        return True
+
+    @staticmethod
+    def segment_distance(point, start, end):
+        px, py, pz = point; sx, sy, sz = start; ex, ey, ez = end
+        vx, vy, vz = ex - sx, ey - sy, ez - sz
+        wx, wy, wz = px - sx, py - sy, pz - sz
+        vv = vx * vx + vy * vy + vz * vz
+        t = max(0.0, min(1.0, (wx * vx + wy * vy + wz * vz) / vv)) if vv > 1.0e-9 else 0.0
+        cx, cy, cz = sx + t * vx, sy + t * vy, sz + t * vz
+        dx, dy, dz = px - cx, py - cy, pz - cz
+        return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+    @staticmethod
+    def segment_projection(point, start, end):
+        px, py, pz = point; sx, sy, sz = start; ex, ey, ez = end
+        vx, vy, vz = ex - sx, ey - sy, ez - sz
+        vv = vx * vx + vy * vy + vz * vz
+        if vv <= 1.0e-9:
+            return 0.0
+        wx, wy, wz = px - sx, py - sy, pz - sz
+        return max(0.0, min(1.0, (wx * vx + wy * vy + wz * vz) / vv))
+
+    @staticmethod
+    def point_tuple_from_position(pos):
+        return (pos.x, pos.y, pos.z)
+
+    @staticmethod
+    def transform_point(point, transform):
+        x, y, z = point; q = transform.transform.rotation
+        tx = 2.0 * (q.y * z - q.z * y); ty = 2.0 * (q.z * x - q.x * z); tz = 2.0 * (q.x * y - q.y * x)
+        rx = x + q.w * tx + (q.y * tz - q.z * ty)
+        ry = y + q.w * ty + (q.z * tx - q.x * tz)
+        rz = z + q.w * tz + (q.x * ty - q.y * tx)
+        t = transform.transform.translation
+        return (rx + t.x, ry + t.y, rz + t.z)
+
+    def reference_path_clear(self, start_pt, end_pt):
+        if not self.obstacle_guard_enabled:
+            return True
+        if self.latest_cloud_points is None:
+            return not self.require_obstacle_cloud
+        min_z = min(start_pt[2], end_pt[2]) - self.obstacle_vertical_margin
+        max_z = max(start_pt[2], end_pt[2]) + self.obstacle_vertical_margin
+        min_x = min(start_pt[0], end_pt[0]) - self.obstacle_clearance
+        max_x = max(start_pt[0], end_pt[0]) + self.obstacle_clearance
+        min_y = min(start_pt[1], end_pt[1]) - self.obstacle_clearance
+        max_y = max(start_pt[1], end_pt[1]) + self.obstacle_clearance
+        min_hits = max(1, self.obstacle_min_hits_per_bin)
+        near_hits = max(1, min(min_hits, self.obstacle_near_min_hits_per_bin))
+        near_distance = max(0.0, self.obstacle_near_strict_distance)
+        bin_size = max(0.05, self.obstacle_bin_size)
+        segment_len = math.sqrt(
+            (end_pt[0] - start_pt[0]) ** 2
+            + (end_pt[1] - start_pt[1]) ** 2
+            + (end_pt[2] - start_pt[2]) ** 2
+        )
+        hit_bins = {}
+        for point in self.latest_cloud_points:
+            x, y, z = point
+            if z < self.obstacle_min_world_z:
+                continue
+            if x < min_x or x > max_x or y < min_y or y > max_y or z < min_z or z > max_z:
+                continue
+            if self.segment_distance(point, start_pt, end_pt) < self.obstacle_clearance:
+                along = self.segment_projection(point, start_pt, end_pt) * segment_len
+                required_hits = near_hits if along <= near_distance else min_hits
+                if required_hits <= 1:
+                    return False
+                bin_idx = int(along / bin_size)
+                hit_bins[bin_idx] = hit_bins.get(bin_idx, 0) + 1
+                if hit_bins[bin_idx] >= required_hits:
+                    return False
+        return True
+
+    # ---- Polynomial trajectory sampling ----
+
+    @staticmethod
+    def sample_poly_coefs(coefs, t):
+        """Evaluate SUPER polynomial coefficients at local piece time in seconds.
+
+        SUPER stores coefficients in descending order: [t^7, ..., t, 1].
+        """
+        result = 0.0
+        tp = 1.0
+        for c in reversed(coefs):
+            if math.isfinite(c):
+                result += c * tp
+            tp *= t
+        return result
+
+    def sample_trajectory(self, poly_msg):
+        """Sample PolynomialTrajectory into list of (x,y,z,yaw) at dt intervals.
+
+        quadrotor_msgs/PolynomialTrajectory uses flat coefficient arrays:
+        coef_pos_x[] = all x coefs concatenated (order+1 coefs per piece)
+        time_pos[] = duration of each piece
+        """
+        points = []
+        num_piece = poly_msg.piece_num_pos
+        if num_piece == 0 or len(poly_msg.time_pos) == 0:
+            return points
+
+        order = poly_msg.order_pos
+        coefs_per_piece = order + 1
+        dt = self.traj_sample_dt
+
+        for piece_idx in range(num_piece):
+            duration = poly_msg.time_pos[piece_idx]
+            if duration <= 0.0 or not math.isfinite(duration):
+                continue
+
+            # Extract coefficients for this piece from the flat arrays.
+            start_idx = piece_idx * coefs_per_piece
+            end_idx = start_idx + coefs_per_piece
+
+            coef_x = poly_msg.coef_pos_x[start_idx:end_idx] if start_idx < len(poly_msg.coef_pos_x) else []
+            coef_y = poly_msg.coef_pos_y[start_idx:end_idx] if start_idx < len(poly_msg.coef_pos_y) else []
+            coef_z = poly_msg.coef_pos_z[start_idx:end_idx] if start_idx < len(poly_msg.coef_pos_z) else []
+
+            # Yaw coefficients (if available)
+            yaw_order = poly_msg.order_yaw
+            yaw_coefs_per_piece = yaw_order + 1
+            yaw_start = piece_idx * yaw_coefs_per_piece
+            yaw_end = yaw_start + yaw_coefs_per_piece
+            coef_yaw = poly_msg.coef_yaw[yaw_start:yaw_end] if yaw_start < len(poly_msg.coef_yaw) else []
+
+            if not coef_x:
+                continue
+
+            n_samples = max(1, int(math.ceil(duration / dt)))
+            for s in range(n_samples + 1):
+                t = min(duration, s * dt)
+                x = self.sample_poly_coefs(coef_x, t)
+                y = self.sample_poly_coefs(coef_y, t)
+                z = self.sample_poly_coefs(coef_z, t)
+                yaw = self.sample_poly_coefs(coef_yaw, t) if coef_yaw else 0.0
+                points.append((x, y, z, yaw))
+        return points
+
+    def check_trajectory_safety(self, points, odom):
+        """Rough safety check: verify first and last points are clear from obstacles."""
+        if not points or odom is None:
+            return True
+        start = self.point_tuple_from_position(odom.pose.pose.position)
+        # Check a few sample points along the trajectory
+        stride = max(1, len(points) // 10)
+        for i in range(0, len(points), stride):
+            px, py, pz, _ = points[i]
+            if not self.reference_path_clear(start, (px, py, pz)):
+                rospy.logwarn_throttle(1.0, "Trajectory blocked by obstacle at point %d/%d", i, len(points))
+                return False
+        return True
+
+    # ---- MRS trajectory loading ----
+
+    def ensure_traj_ref_proxy(self):
+        if self.dry_run:
+            return True
+        if self.traj_ref_proxy is not None:
+            return True
+        try:
+            rospy.wait_for_service(self.trajectory_reference_service, timeout=2.0)
+            self.traj_ref_proxy = rospy.ServiceProxy(self.trajectory_reference_service, TrajectoryReferenceSrv)
+            rospy.loginfo("Connected to MRS trajectory_reference service %s", self.trajectory_reference_service)
+            return True
+        except rospy.ROSException:
+            return False
+
+    def ensure_start_tracking_proxy(self):
+        if self.dry_run:
+            return True
+        if self.start_tracking_proxy is not None:
+            return True
+        try:
+            rospy.wait_for_service(self.start_trajectory_tracking_service, timeout=1.0)
+            self.start_tracking_proxy = rospy.ServiceProxy(
+                self.start_trajectory_tracking_service, Trigger
+            )
+            rospy.loginfo(
+                "Connected to MRS start_trajectory_tracking service %s",
+                self.start_trajectory_tracking_service,
+            )
+            return True
+        except rospy.ROSException:
+            return False
+
+    def start_trajectory_tracking(self):
+        if self.dry_run:
+            rospy.loginfo("dry-run start_trajectory_tracking")
+            return True
+        if not self.ensure_start_tracking_proxy():
+            rospy.logwarn_throttle(1.0, "start_trajectory_tracking service not available")
+            return False
+        try:
+            resp = self.start_tracking_proxy()
+            if not resp.success:
+                rospy.logwarn_throttle(1.0, "MRS start_trajectory_tracking rejected: %s", resp.message)
+            return bool(resp.success)
+        except rospy.ServiceException as exc:
+            rospy.logwarn_throttle(1.0, "start_trajectory_tracking call failed: %s", exc)
+            self.start_tracking_proxy = None
+            return False
+
+    def load_trajectory_to_mrs(self, points, poly_msg):
+        """Load sampled polynomial trajectory into MRS via trajectory_reference."""
+        if not points:
+            return False
+        if not self.ensure_traj_ref_proxy():
+            rospy.logwarn_throttle(1.0, "trajectory_reference service not available")
+            return False
+
+        req = TrajectoryReferenceSrvRequest()
+        req.trajectory.header.stamp = rospy.Time.now()
+        req.trajectory.header.frame_id = self.world_frame
+        req.trajectory.dt = self.traj_sample_dt
+        req.trajectory.use_heading = True
+        req.trajectory.fly_now = self.trajectory_fly_now
+        req.trajectory.input_id = poly_msg.trajectory_id if poly_msg else 0
+
+        for x, y, z, yaw in points:
+            ref = Reference()
+            ref.position = Point(x, y, z)
+            ref.heading = yaw if math.isfinite(yaw) else 0.0
+            req.trajectory.points.append(ref)
+
+        try:
+            resp = self.traj_ref_proxy(req)
+            if resp.success:
+                self.stop_reference_stream()
+                rospy.loginfo_throttle(
+                    1.0,
+                    "SUPER trajectory loaded: %d pts, dt=%.2f, fly_now=%s",
+                    len(points),
+                    self.traj_sample_dt,
+                    self.trajectory_fly_now,
+                )
+                if (not self.trajectory_fly_now) or self.start_tracking_after_load:
+                    if not self.start_trajectory_tracking():
+                        return False
+                self.hover_requested = False
+                self.publish_blocked(False)
+            else:
+                rospy.logwarn_throttle(1.0, "MRS rejected trajectory: %s", resp.message)
+            return resp.success
+        except rospy.ServiceException as exc:
+            rospy.logwarn_throttle(1.0, "trajectory_reference call failed: %s", exc)
+            self.traj_ref_proxy = None
+            return False
+
+    def start_reference_stream(self, points, poly_msg):
+        """Start replaying sampled trajectory points through the reference service.
+
+        LineTracker does not implement trajectory tracking, but it does accept
+        continuously updated reference points.
+        """
+        if not points:
+            return False
+        self.stream_points = points
+        self.stream_index = 0
+        self.stream_next_time = rospy.Time.now()
+        self.stream_start_time = self.stream_next_time
+        self.stream_input_id = poly_msg.trajectory_id if poly_msg else 0
+        self.hover_requested = False
+        self.publish_blocked(False)
+        rospy.loginfo(
+            "SUPER trajectory streaming via reference service: %d pts, dt=%.2f, id=%d",
+            len(points), self.traj_sample_dt, self.stream_input_id,
+        )
+        return True
+
+    def stop_reference_stream(self):
+        self.stream_points = []
+        self.stream_index = 0
+        self.stream_next_time = rospy.Time(0)
+        self.stream_start_time = rospy.Time(0)
+        self.stream_input_id = -1
+
+    # ---- Ensure reference (fallback) proxy ----
+
+    def ensure_reference_proxy(self):
+        if self.dry_run:
+            return True
+        if self.reference_proxy is not None:
+            return True
+        srv_type = None
+        try:
+            srv_type = rosservice.get_service_type(self.reference_service)
+        except Exception:
+            pass
+        if srv_type != "mrs_msgs/ReferenceStampedSrv":
+            return False
+        try:
+            rospy.wait_for_service(self.reference_service, timeout=1.0)
+            self.reference_proxy = rospy.ServiceProxy(self.reference_service, ReferenceStampedSrv)
+            rospy.loginfo("Connected to MRS reference service %s (fallback)", self.reference_service)
+            return True
+        except rospy.ROSException:
+            return False
+
+    def ensure_hover_proxy(self):
+        if self.dry_run:
+            return True
+        if self.hover_proxy is not None:
+            return True
+        try:
+            rospy.wait_for_service(self.hover_service, timeout=1.0)
+            self.hover_proxy = rospy.ServiceProxy(self.hover_service, Trigger)
+            return True
+        except rospy.ROSException:
+            return False
+
+    def request_hover_once(self, reason):
+        if not self.request_hover_on_blocked:
+            rospy.logwarn("Blocked reference without hover request: %s", reason)
+            return
+        if self.hover_requested:
+            return
+        self.hover_requested = True
+        rospy.logwarn("Requesting MRS hover: %s", reason)
+        if self.dry_run:
+            return
+        if not self.ensure_hover_proxy():
+            return
+        try:
+            resp = self.hover_proxy()
+            if not resp.success:
+                rospy.logwarn_throttle(1.0, "MRS hover rejected: %s", resp.message)
+        except rospy.ServiceException as exc:
+            rospy.logwarn_throttle(1.0, "Hover service call failed: %s", exc)
+            self.hover_proxy = None
+
+    # ---- Callbacks ----
+
+    def command_callback(self, msg):
+        with self.lock:
+            self.latest_cmd = msg
+            self.latest_cmd_time = rospy.Time.now()
+
+    def poly_traj_callback(self, msg):
+        with self.lock:
+            self.latest_poly_traj = msg
+            self.latest_poly_traj_time = rospy.Time.now()
+            self.latest_poly_traj_seq += 1
+
+    def direct_goal_callback(self, msg):
+        if msg.header.stamp and msg.header.stamp > rospy.Time.now() + rospy.Duration(1.0):
+            rospy.logwarn_throttle(2.0, "Ignoring stale latched direct goal from a future sim time")
+            return
+        with self.lock:
+            self.latest_direct_goal = msg
+            self.latest_direct_goal_time = rospy.Time.now()
+
+    def odom_callback(self, msg):
+        with self.lock:
+            self.latest_odom = msg
+
+    def cloud_callback(self, msg):
+        cloud_frame = msg.header.frame_id
+        if not cloud_frame:
+            with self.lock:
+                self.latest_cloud_points = None
+                self.latest_cloud_stamp = None
+            return
+        if self.max_cloud_age > 0.0 and msg.header.stamp:
+            age = (rospy.Time.now() - msg.header.stamp).to_sec()
+            if age > self.max_cloud_age:
+                rospy.logwarn_throttle(
+                    1.0,
+                    "Dropping stale point cloud age=%.2fs > %.2fs",
+                    age,
+                    self.max_cloud_age,
+                )
+                with self.lock:
+                    self.latest_cloud_points = None
+                    self.latest_cloud_stamp = None
+                return
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.world_frame, cloud_frame, msg.header.stamp, rospy.Duration(0.05))
+        except (tf2_ros.LookupException, tf2_ros.ConnectivityException, tf2_ros.ExtrapolationException) as exc:
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    self.world_frame, cloud_frame, rospy.Time(0), rospy.Duration(0.05))
+                rospy.logwarn_throttle(
+                    2.0,
+                    "Point cloud TF at stamp unavailable (%s -> %s): %s; using latest TF",
+                    cloud_frame,
+                    self.world_frame,
+                    exc,
+                )
+            except (tf2_ros.LookupException, tf2_ros.ConnectivityException, tf2_ros.ExtrapolationException) as latest_exc:
+                rospy.logwarn_throttle(
+                    2.0,
+                    "Dropping point cloud, missing TF %s -> %s: %s",
+                    cloud_frame,
+                    self.world_frame,
+                    latest_exc,
+                )
+                with self.lock:
+                    self.latest_cloud_points = None
+                    self.latest_cloud_stamp = None
+                return
+        total_points = msg.width * msg.height if msg.width and msg.height else 0
+        limit = max(1, self.max_cloud_points)
+        stride = max(1, total_points // limit) if total_points > limit else 1
+        self_r2 = self.min_self_radius * self.min_self_radius
+        points = []
+        for idx, point in enumerate(pc2.read_points(msg, field_names=("x", "y", "z"), skip_nans=True)):
+            if stride > 1 and (idx % stride) != 0:
+                continue
+            if len(points) >= limit:
+                break
+            x, y, z = point[:3]
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                continue
+            if self_r2 > 0.0 and (x * x + y * y + z * z) < self_r2:
+                continue
+            points.append(self.transform_point((float(x), float(y), float(z)), transform))
+        with self.lock:
+            self.latest_cloud_points = points
+            self.latest_cloud_stamp = rospy.Time.now()
+
+    # ---- Fallback: point-by-point reference (legacy mode) ----
+
+    def make_reference_request(self, cmd):
+        return self.make_reference_request_from_values(
+            cmd.position.x, cmd.position.y, self.effective_reference_z(cmd),
+            cmd.yaw if math.isfinite(cmd.yaw) else 0.0)
+
+    def make_reference_request_from_values(self, x, y, z, yaw):
+        req = ReferenceStampedSrvRequest()
+        req.header.stamp = rospy.Time.now()
+        req.header.frame_id = self.world_frame
+        req.reference = Reference()
+        req.reference.position = Point(x, y, z)
+        req.reference.heading = yaw if math.isfinite(yaw) else 0.0
+        return req
+
+    def get_latest_inputs(self):
+        with self.lock:
+            return (self.latest_cmd, self.latest_cmd_time,
+                    self.latest_poly_traj, self.latest_poly_traj_time,
+                    self.latest_poly_traj_seq,
+                    self.latest_direct_goal, self.latest_direct_goal_time,
+                    self.latest_odom)
+
+    def send_next_stream_reference(self, now, odom):
+        if not self.stream_points or now < self.stream_next_time:
+            return
+        if self.stream_index >= len(self.stream_points):
+            rospy.loginfo("SUPER reference stream finished: id=%d", self.stream_input_id)
+            self.stop_reference_stream()
+            return
+
+        x, y, z, yaw = self.stream_points[self.stream_index]
+        req = self.make_reference_request_from_values(x, y, z, yaw)
+        if odom is not None:
+            self.clamp_reference_step(req, odom)
+        if not self.sanitize_reference_altitude(req):
+            self.publish_blocked(True)
+            self.request_hover_once("streamed reference altitude rejected")
+            self.stop_reference_stream()
+            return
+
+        start_pt = self.point_tuple_from_position(odom.pose.pose.position) if odom else None
+        end_pt = self.point_tuple_from_position(req.reference.position)
+        if start_pt is not None and not self.reference_path_clear(start_pt, end_pt):
+            self.publish_blocked(True)
+            self.request_hover_once("obstacle guard blocked streamed reference")
+            self.stop_reference_stream()
+            return
+
+        if self.send_reference(req):
+            self.hover_requested = False
+            self.publish_blocked(False)
+            self.stream_index += 1
+            self.stream_next_time = now + rospy.Duration(self.traj_sample_dt)
+        else:
+            rospy.logwarn_throttle(1.0, "reference stream service call failed")
+
+    def spin(self):
+        rate = rospy.Rate(self.send_rate_hz)
+        while not rospy.is_shutdown():
+            now = rospy.Time.now()
+            cmd, cmd_time, poly_traj, poly_time, poly_seq, direct_goal, goal_time, odom = self.get_latest_inputs()
+
+            self.send_next_stream_reference(now, odom)
+
+            # -- PRIMARY MODE: load polynomial trajectories into MRS --
+            if self.use_poly_traj and poly_traj is not None and poly_time is not None:
+                if (
+                    self.poly_requires_recent_direct_goal
+                    and (
+                        goal_time is None
+                        or poly_time < goal_time
+                        or (now - goal_time).to_sec() > self.direct_goal_timeout
+                    )
+                ):
+                    rate.sleep()
+                    continue
+                is_position_traj = bool(poly_traj.type & poly_traj.POSITION_TRAJ)
+                if poly_seq != self.last_poly_traj_seq and is_position_traj:
+                    if (
+                        self.stream_points
+                        and self.min_stream_restart_interval > 0.0
+                        and (now - self.stream_start_time).to_sec() < self.min_stream_restart_interval
+                    ):
+                        rate.sleep()
+                        continue
+                    self.last_poly_traj_seq = poly_seq
+                    rospy.loginfo("New SUPER trajectory seq=%d id=%d pieces=%d, sampling...",
+                                  poly_seq, poly_traj.trajectory_id, poly_traj.piece_num_pos)
+                    points = self.sample_trajectory(poly_traj)
+                    rospy.loginfo("Sampled %d points from trajectory", len(points))
+                    if points and odom is not None:
+                        if self.check_trajectory_safety(points, odom):
+                            if self.poly_traj_delivery == "stream_reference":
+                                self.start_reference_stream(points, poly_traj)
+                            else:
+                                loaded = self.load_trajectory_to_mrs(points, poly_traj)
+                                if not loaded and self.fallback_to_stream_on_trajectory_reject:
+                                    self.start_reference_stream(points, poly_traj)
+                        else:
+                            self.publish_blocked(True)
+                            self.request_hover_once("SUPER trajectory blocked by obstacle")
+                    elif points:
+                        if self.poly_traj_delivery == "stream_reference":
+                            self.start_reference_stream(points, poly_traj)
+                        else:
+                            loaded = self.load_trajectory_to_mrs(points, poly_traj)
+                            if not loaded and self.fallback_to_stream_on_trajectory_reject:
+                                self.start_reference_stream(points, poly_traj)
+
+            # -- FALLBACK: point-by-point reference for PositionCommand --
+            elif not self.use_poly_traj and cmd is not None and cmd_time is not None:
+                if (now - cmd_time).to_sec() < self.command_timeout:
+                    if self.is_finite_command(cmd) and self.passes_altitude_gate(cmd):
+                        req = self.make_reference_request(cmd)
+                        if odom is not None:
+                            self.clamp_reference_step(req, odom)
+                        if self.sanitize_reference_altitude(req):
+                            start_pt = self.point_tuple_from_position(odom.pose.pose.position) if odom else None
+                            end_pt = self.point_tuple_from_position(req.reference.position)
+                            if start_pt is None or self.reference_path_clear(start_pt, end_pt):
+                                self.hover_requested = False
+                                self.publish_blocked(False)
+                                self.send_reference(req)
+                            else:
+                                self.publish_blocked(True)
+                                self.request_hover_once("obstacle guard blocked reference")
+            rate.sleep()
+
+    def clamp_reference_step(self, req, odom):
+        if odom is None:
+            return False
+        start = odom.pose.pose.position; end = req.reference.position
+        changed = False
+
+        if self.max_horizontal_reference_step > 0.0:
+            dx, dy = end.x - start.x, end.y - start.y
+            dist_xy = math.sqrt(dx * dx + dy * dy)
+            if dist_xy > self.max_horizontal_reference_step and dist_xy > 1.0e-9:
+                scale = self.max_horizontal_reference_step / dist_xy
+                end.x = start.x + dx * scale
+                end.y = start.y + dy * scale
+                changed = True
+
+        if self.max_vertical_reference_step > 0.0:
+            dz = end.z - start.z
+            if abs(dz) > self.max_vertical_reference_step:
+                end.z = start.z + math.copysign(self.max_vertical_reference_step, dz)
+                changed = True
+
+        if self.max_reference_step <= 0.0:
+            return changed
+
+        dx, dy, dz = end.x - start.x, end.y - start.y, end.z - start.z
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist <= self.max_reference_step or dist <= 1.0e-9:
+            return changed
+        scale = self.max_reference_step / dist
+        end.x = start.x + dx * scale; end.y = start.y + dy * scale; end.z = start.z + dz * scale
+        return True
+
+    def send_reference(self, req):
+        if self.dry_run:
+            rospy.loginfo_throttle(1.0, "dry-run reference: %.2f %.2f %.2f", req.reference.position.x, req.reference.position.y, req.reference.position.z)
+            return True
+        if not self.ensure_reference_proxy():
+            return False
+        try:
+            resp = self.reference_proxy(req)
+            return bool(resp.success)
+        except rospy.ServiceException:
+            self.reference_proxy = None
+            return False
+
+
+if __name__ == "__main__":
+    rospy.init_node("super_mrs_bridge_node")
+    SuperMrsBridge().spin()

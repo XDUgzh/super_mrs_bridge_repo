@@ -1,0 +1,52 @@
+uav_mass: 0.75
+
+motor_params:
+  n_motors: 4
+  a:  0.39413
+  b: -0.17647
+
+# Fast f330 platform override for high-speed forest threading.
+# Based on /opt/ros/noetic/share/mrs_uav_gazebo_simulation/config/mrs_uav_system/f330.yaml.
+model_params:
+
+  arm_length: 0.165 # [m]
+  body_height: 0.07 # [m]
+
+  propulsion:
+
+    # force [N] = force_constant * rpm^2
+    force_constant: 0.000000139
+
+    # torque [Nm] = torque_constant * force [N]
+    torque_constant: 0.07
+
+    prop_radius: 0.09 # [m]
+
+    # allocation motors -> torques
+
+    # quadrotor X configuration
+    allocation_matrix: [
+      -0.707, 0.707, 0.707,  -0.707, # *= force_constant*arm_length
+      -0.707, 0.707, -0.707, 0.707,  # *= force_constant*arm_length
+      -1,     -1,    1,      1,      # *= moment_constant*force_constant
+      1,      1,     1,      1,      # *= force_constant
+    ]
+
+    rpm:
+      min: 1459  # [revolutions/minute]
+      max: 9722  # [revolutions/minute]
+
+mrs_uav_managers:
+
+  constraint_manager:
+
+    default_constraints:
+      gps_garmin: "superfast"
+      gps_baro: "forest5"
+      rtk: "superfast"
+      aloam: "slow"
+      hector_garmin: "slow"
+      vio: "slow"
+      optflow: "slow"
+      other: "slow"
+      ground_truth: "superfast"

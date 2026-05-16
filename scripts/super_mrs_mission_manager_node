@@ -1,0 +1,2917 @@
+#!/usr/bin/env python3
+import math
+import heapq
+import threading
+
+import rospy
+from gazebo_msgs.msg import ModelStates
+from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import Point
+from mrs_msgs.msg import Reference
+from mrs_msgs.srv import (
+    ReferenceStampedSrv,
+    ReferenceStampedSrvRequest,
+    String as StringSrv,
+    VelocityReferenceStampedSrv,
+    VelocityReferenceStampedSrvRequest,
+)
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import PointCloud2
+import sensor_msgs.point_cloud2 as pc2
+from std_msgs.msg import Bool
+from std_srvs.srv import Trigger
+import tf2_ros
+
+
+class SuperMrsMissionManager:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.uav_name = rospy.get_param("~uav_name", "uav1")
+        self.world_frame = rospy.get_param("~world_frame", f"{self.uav_name}/gps_baro_origin")
+        self.odom_topic = rospy.get_param(
+            "~odom_topic", f"/{self.uav_name}/estimation_manager/odom_main"
+        )
+        self.mission_goal_topic = rospy.get_param("~mission_goal_topic", "/super_mrs/mission_goal")
+        self.local_goal_topic = rospy.get_param("~local_goal_topic", "/planning/click_goal")
+        self.bridge_blocked_topic = rospy.get_param(
+            "~bridge_blocked_topic", "/super_mrs_bridge/blocked"
+        )
+        self.altitude = float(rospy.get_param("~altitude", 1.0))
+        self.local_step = float(rospy.get_param("~local_step", 6.0))
+        self.forward_step = float(rospy.get_param("~bypass_forward_step", 4.0))
+        self.reached_radius = float(rospy.get_param("~reached_radius", 1.0))
+        self.mission_goal_reached_radius = float(
+            rospy.get_param("~mission_goal_reached_radius", self.reached_radius)
+        )
+        self.mission_goal_altitude_tolerance = float(
+            rospy.get_param("~mission_goal_altitude_tolerance", 0.35)
+        )
+        self.progress_timeout = float(rospy.get_param("~progress_timeout", 8.0))
+        self.progress_epsilon = float(rospy.get_param("~progress_epsilon", 0.4))
+        self.republish_period = float(rospy.get_param("~republish_period", 2.0))
+        self.blocked_replan_period = float(rospy.get_param("~blocked_replan_period", 4.0))
+        self.blocked_grace_period = float(rospy.get_param("~blocked_grace_period", 0.2))
+        self.bypass_offsets = list(rospy.get_param("~bypass_offsets", [2.0, -2.0, 4.0, -4.0]))
+        self.sim_tree_planner_enabled = bool(rospy.get_param("~sim_tree_planner_enabled", False))
+        self.allow_tree_model_cloud_fallback = bool(
+            rospy.get_param("~allow_tree_model_cloud_fallback", False)
+        )
+        self.model_states_topic = rospy.get_param("~model_states_topic", "/gazebo/model_states")
+        self.tree_model_prefix = rospy.get_param("~tree_model_prefix", "tree")
+        self.tree_clearance = float(rospy.get_param("~tree_clearance", 1.0))
+        self.tree_grid_resolution = float(rospy.get_param("~tree_grid_resolution", 0.5))
+        self.tree_search_lateral_limit = float(rospy.get_param("~tree_search_lateral_limit", 8.0))
+        self.tree_goal_margin = float(rospy.get_param("~tree_goal_margin", 4.0))
+        self.direct_reference_enabled = bool(rospy.get_param("~direct_reference_enabled", False))
+        self.local_replanning_enabled = bool(rospy.get_param("~local_replanning_enabled", False))
+        self.direct_reference_service = rospy.get_param(
+            "~direct_reference_service",
+            f"/{self.uav_name}/control_manager/reference",
+        )
+        self.direct_velocity_service = rospy.get_param(
+            "~direct_velocity_service",
+            f"/{self.uav_name}/control_manager/velocity_reference",
+        )
+        self.direct_switch_tracker_service = rospy.get_param(
+            "~direct_switch_tracker_service",
+            f"/{self.uav_name}/control_manager/switch_tracker",
+        )
+        self.direct_velocity_tracker = rospy.get_param("~direct_velocity_tracker", "MpcTracker")
+        self.direct_tracker_refresh_period = float(
+            rospy.get_param("~direct_tracker_refresh_period", 2.0)
+        )
+        self.direct_command_mode = rospy.get_param("~direct_command_mode", "velocity")
+        self.direct_hover_service = rospy.get_param(
+            "~direct_hover_service",
+            f"/{self.uav_name}/control_manager/hover",
+        )
+        self.direct_speed = float(rospy.get_param("~direct_speed", 5.0))
+        self.direct_min_speed = float(rospy.get_param("~direct_min_speed", 0.8))
+        self.direct_speed_ramp_time = float(rospy.get_param("~direct_speed_ramp_time", 0.0))
+        self.direct_brake_accel = float(rospy.get_param("~direct_brake_accel", 2.5))
+        self.direct_safety_horizon = float(rospy.get_param("~direct_safety_horizon", 12.0))
+        self.direct_safety_time = float(rospy.get_param("~direct_safety_time", 1.6))
+        self.direct_blocked_grace_period = float(
+            rospy.get_param("~direct_blocked_grace_period", self.blocked_grace_period)
+        )
+        self.direct_rate_hz = float(rospy.get_param("~direct_rate_hz", 50.0))
+        self.direct_lookahead = float(rospy.get_param("~direct_lookahead", 2.0))
+        self.direct_altitude = float(rospy.get_param("~direct_altitude", self.altitude))
+        self.direct_tree_clearance = float(
+            rospy.get_param("~direct_tree_clearance", self.tree_clearance)
+        )
+        self.direct_preclimb_enabled = bool(rospy.get_param("~direct_preclimb_enabled", True))
+        self.direct_preclimb_margin = float(rospy.get_param("~direct_preclimb_margin", 0.35))
+        self.direct_velocity_altitude_tolerance = float(
+            rospy.get_param("~direct_velocity_altitude_tolerance", 0.35)
+        )
+        self.direct_altitude_gate_enabled = bool(
+            rospy.get_param("~direct_altitude_gate_enabled", True)
+        )
+        self.direct_goal_altitude_gate_enabled = bool(
+            rospy.get_param("~direct_goal_altitude_gate_enabled", True)
+        )
+        self.direct_goal_altitude_gate_tolerance = float(
+            rospy.get_param("~direct_goal_altitude_gate_tolerance", 0.20)
+        )
+        self.direct_goal_altitude_gate_xy_radius = float(
+            rospy.get_param("~direct_goal_altitude_gate_xy_radius", 0.8)
+        )
+        self.max_direct_vertical_reference_step = float(
+            rospy.get_param("~max_direct_vertical_reference_step", 0.20)
+        )
+        self.velocity_escape_enabled = bool(
+            rospy.get_param("~velocity_escape_enabled", True)
+        )
+        self.velocity_escape_speed = float(rospy.get_param("~velocity_escape_speed", 0.45))
+        self.velocity_escape_step = float(rospy.get_param("~velocity_escape_step", 0.8))
+        self.velocity_escape_min_clearance = float(
+            rospy.get_param("~velocity_escape_min_clearance", 0.45)
+        )
+        self.velocity_escape_clearance_gain = float(
+            rospy.get_param("~velocity_escape_clearance_gain", 0.08)
+        )
+        self.relaxed_escape_enabled = bool(
+            rospy.get_param("~relaxed_escape_enabled", False)
+        )
+        self.direct_path_follow_enabled = bool(
+            rospy.get_param("~direct_path_follow_enabled", True)
+        )
+        self.direct_path_min_lookahead = float(
+            rospy.get_param("~direct_path_min_lookahead", 2.0)
+        )
+        self.direct_replan_period = float(rospy.get_param("~direct_replan_period", 0.5))
+        self.max_direct_reference_xy_step = float(
+            rospy.get_param("~max_direct_reference_xy_step", 0.18)
+        )
+        self.max_direct_reference_distance = float(
+            rospy.get_param(
+                "~max_direct_reference_distance",
+                max(1.0, self.direct_lookahead, self.direct_path_min_lookahead),
+            )
+        )
+        self.max_direct_reference_backtrack = float(
+            rospy.get_param("~max_direct_reference_backtrack", 0.30)
+        )
+        self.max_direct_reference_heading_step = float(
+            rospy.get_param("~max_direct_reference_heading_step", 0.18)
+        )
+        self.local_grid_planner_enabled = bool(
+            rospy.get_param("~local_grid_planner_enabled", True)
+        )
+        self.local_grid_horizon = float(rospy.get_param("~local_grid_horizon", 22.0))
+        self.local_grid_resolution = float(rospy.get_param("~local_grid_resolution", 0.5))
+        self.local_grid_z_resolution = float(rospy.get_param("~local_grid_z_resolution", 0.35))
+        self.local_grid_lateral_limit = float(
+            rospy.get_param("~local_grid_lateral_limit", 9.0)
+        )
+        self.local_grid_target_lateral_limit = float(
+            rospy.get_param("~local_grid_target_lateral_limit", self.local_grid_lateral_limit)
+        )
+        self.local_grid_lateral_penalty = float(
+            rospy.get_param("~local_grid_lateral_penalty", 0.06)
+        )
+        self.local_grid_vertical_penalty = float(
+            rospy.get_param("~local_grid_vertical_penalty", 0.08)
+        )
+        self.local_grid_vertical_escape_xy_progress = float(
+            rospy.get_param("~local_grid_vertical_escape_xy_progress", 0.15)
+        )
+        self.local_grid_min_vertical_step = float(
+            rospy.get_param("~local_grid_min_vertical_step", 0.25)
+        )
+        self.local_grid_allow_reverse = bool(
+            rospy.get_param("~local_grid_allow_reverse", False)
+        )
+        self.local_grid_clearance = float(
+            rospy.get_param("~local_grid_clearance", 0.5)
+        )
+        self.local_grid_vertical_clearance = float(
+            rospy.get_param("~local_grid_vertical_clearance", 0.45)
+        )
+        self.local_grid_min_xy_progress = float(
+            rospy.get_param("~local_grid_min_xy_progress", 0.6)
+        )
+        self.local_grid_max_nodes = int(rospy.get_param("~local_grid_max_nodes", 12000))
+
+        self.cloud_candidates_enabled = bool(
+            rospy.get_param("~cloud_candidates_enabled", True)
+        )
+        self.candidate_cloud_topic = rospy.get_param(
+            "~candidate_cloud_topic",
+            f"/{self.uav_name}/pcl_filter_mid360/points_processed",
+        )
+        self.candidate_min_clearance = float(
+            rospy.get_param("~candidate_min_clearance", 0.5)
+        )
+        self.candidate_step_sizes = list(
+            rospy.get_param("~candidate_step_sizes", [5.0, 7.0, 9.0, 11.0])
+        )
+        self.candidate_angles_deg = list(
+            rospy.get_param(
+                "~candidate_angles_deg",
+                [0.0, -15.0, 15.0, -30.0, 30.0, -45.0, 45.0, -60.0, 60.0],
+            )
+        )
+        self.candidate_vertical_offsets = list(
+            rospy.get_param("~candidate_vertical_offsets", [0.0, -0.2, 0.3, 0.5])
+        )
+        self.candidate_min_altitude = float(rospy.get_param("~candidate_min_altitude", 0.5))
+        self.candidate_max_altitude = float(rospy.get_param("~candidate_max_altitude", 1.5))
+        self.candidate_vertical_penalty = float(
+            rospy.get_param("~candidate_vertical_penalty", 0.05)
+        )
+        self.candidate_lateral_penalty = float(
+            rospy.get_param("~candidate_lateral_penalty", 0.0)
+        )
+        self.candidate_angle_penalty = float(
+            rospy.get_param("~candidate_angle_penalty", 0.0)
+        )
+        self.candidate_step_penalty = float(
+            rospy.get_param("~candidate_step_penalty", 0.0)
+        )
+        self.candidate_vertical_margin = float(
+            rospy.get_param("~candidate_vertical_margin", 0.5)
+        )
+        self.max_candidate_climb_delta = float(
+            rospy.get_param("~max_candidate_climb_delta", float("inf"))
+        )
+        self.candidate_min_world_z = float(
+            rospy.get_param("~candidate_min_world_z", 0.3)
+        )
+        self.candidate_min_hits_per_bin = int(
+            rospy.get_param("~candidate_min_hits_per_bin", 2)
+        )
+        self.candidate_bin_size = float(rospy.get_param("~candidate_bin_size", 0.3))
+        self.candidate_near_strict_distance = float(
+            rospy.get_param("~candidate_near_strict_distance", 2.0)
+        )
+        self.candidate_near_min_hits_per_bin = int(
+            rospy.get_param("~candidate_near_min_hits_per_bin", 1)
+        )
+        self.candidate_clearance_weight = float(
+            rospy.get_param("~candidate_clearance_weight", 0.2)
+        )
+        self.candidate_angle_switch_penalty = float(
+            rospy.get_param("~candidate_angle_switch_penalty", 1.0)
+        )
+        self.candidate_angle_switch_threshold_deg = float(
+            rospy.get_param("~candidate_angle_switch_threshold_deg", 30.0)
+        )
+        self.candidate_min_progress = float(
+            rospy.get_param("~candidate_min_progress", 1.0)
+        )
+        self.candidate_max_lateral_offset = float(
+            rospy.get_param("~candidate_max_lateral_offset", 3.0)
+        )
+        self.candidate_max_angle_deg = float(
+            rospy.get_param("~candidate_max_angle_deg", 60.0)
+        )
+        self.candidate_escape_min_progress = float(
+            rospy.get_param("~candidate_escape_min_progress", 0.5)
+        )
+        self.candidate_escape_max_lateral_offset = float(
+            rospy.get_param(
+                "~candidate_escape_max_lateral_offset",
+                max(self.candidate_max_lateral_offset, 4.0),
+            )
+        )
+        self.candidate_escape_max_angle_deg = float(
+            rospy.get_param("~candidate_escape_max_angle_deg", 90.0)
+        )
+        self.min_forward_angle_when_blocked_deg = float(
+            rospy.get_param("~min_forward_angle_when_blocked_deg", 45.0)
+        )
+        self.rejected_goal_radius = float(rospy.get_param("~rejected_goal_radius", 1.0))
+        self.rejected_goal_vertical_radius = float(
+            rospy.get_param("~rejected_goal_vertical_radius", 0.2)
+        )
+        self.rejected_goal_ignore_z = bool(rospy.get_param("~rejected_goal_ignore_z", False))
+        self.rejected_goal_timeout = float(rospy.get_param("~rejected_goal_timeout", 10.0))
+        self.startup_escape_enabled = bool(rospy.get_param("~startup_escape_enabled", True))
+        self.startup_escape_radius = float(rospy.get_param("~startup_escape_radius", 8.0))
+        self.startup_escape_duration = float(
+            rospy.get_param("~startup_escape_duration", 12.0)
+        )
+        self.max_escape_climb_delta = float(
+            rospy.get_param("~max_escape_climb_delta", 0.25)
+        )
+        self.startup_escape_along_offsets = list(
+            rospy.get_param("~startup_escape_along_offsets", [2.0, 3.5, 5.0])
+        )
+        self.startup_escape_lateral_offsets = list(
+            rospy.get_param("~startup_escape_lateral_offsets", [5.0, -5.0, 7.0, -7.0])
+        )
+        self.startup_escape_altitudes = list(
+            rospy.get_param("~startup_escape_altitudes", [3.2, 2.4, 4.0, 1.2])
+        )
+        self.startup_escape_vertical_bonus = float(
+            rospy.get_param("~startup_escape_vertical_bonus", 0.4)
+        )
+        self.corridor_escape_enabled = bool(rospy.get_param("~corridor_escape_enabled", True))
+        self.corridor_escape_vertical_bonus = float(
+            rospy.get_param("~corridor_escape_vertical_bonus", 0.3)
+        )
+        self.escape_lateral_penalty = float(
+            rospy.get_param("~escape_lateral_penalty", self.candidate_lateral_penalty)
+        )
+        self.escape_angle_penalty = float(
+            rospy.get_param("~escape_angle_penalty", self.candidate_angle_penalty)
+        )
+        self.duplicate_goal_epsilon = float(rospy.get_param("~duplicate_goal_epsilon", 0.05))
+        self.duplicate_goal_timeout = float(rospy.get_param("~duplicate_goal_timeout", 5.0))
+        self.max_cloud_points = int(rospy.get_param("~max_cloud_points", 6000))
+        self.min_self_radius = float(rospy.get_param("~min_self_radius", 0.8))
+        self.max_cloud_age = float(rospy.get_param("~max_cloud_age", 0.35))
+        self.max_cloud_stamp_lag = float(
+            rospy.get_param("~max_cloud_stamp_lag", max(2.0, 2.0 * self.max_cloud_age))
+        )
+        self.goal_altitude_soft_radius = float(
+            rospy.get_param("~goal_altitude_soft_radius", 12.0)
+        )
+        self.goal_altitude_hard_radius = float(
+            rospy.get_param("~goal_altitude_hard_radius", 6.0)
+        )
+        self.goal_altitude_soft_margin = float(
+            rospy.get_param("~goal_altitude_soft_margin", 0.55)
+        )
+        self.goal_altitude_hard_margin = float(
+            rospy.get_param("~goal_altitude_hard_margin", 0.20)
+        )
+
+        self.latest_odom = None
+        self.final_goal = None
+        self.active_goal = None
+        self.active_goal_time = None
+        self.last_publish_time = None
+        self.last_direct_replan_time = None
+        self.best_active_distance = float("inf")
+        self.last_progress_time = None
+        self.bridge_blocked = False
+        self.bridge_blocked_since = None
+        self.direct_blocked_since = None
+        self.bypass_index = 0
+        self.last_bypass_time = None
+        self.last_mission_goal_time = None
+        self.mission_start_time = None
+        self.mission_start_position = None
+        self.tree_positions = []
+        self.latest_cloud_points = None
+        self.latest_cloud_stamp = None
+        self.latest_cloud_header_lag = 0.0
+        self.rejected_goals = []
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
+        self.reference_proxy = None
+        self.velocity_proxy = None
+        self.switch_tracker_proxy = None
+        self.velocity_tracker_requested = False
+        self.last_tracker_switch_time = None
+        self.hover_proxy = None
+        self.direct_hover_requested = False
+        self.last_safe_direct_reference = None
+        self.last_direct_reference_point = None
+        self.last_direct_reference_heading = None
+        self.last_direct_reference_time = None
+        self.last_candidate_angle_rad = None
+        self.relaxed_escape_goal = None
+
+        self.local_goal_pub = rospy.Publisher(self.local_goal_topic, PoseStamped, queue_size=1, latch=True)
+        rospy.Subscriber(self.odom_topic, Odometry, self.odom_callback, queue_size=20)
+        rospy.Subscriber(self.mission_goal_topic, PoseStamped, self.goal_callback, queue_size=1)
+        rospy.Subscriber(self.bridge_blocked_topic, Bool, self.blocked_callback, queue_size=1)
+        if self.sim_tree_planner_enabled:
+            rospy.Subscriber(self.model_states_topic, ModelStates, self.model_states_callback, queue_size=1)
+        if self.cloud_candidates_enabled:
+            rospy.Subscriber(
+                self.candidate_cloud_topic, PointCloud2, self.cloud_callback, queue_size=1
+            )
+        rospy.loginfo(
+            "super_mrs_mission_manager listens mission=%s odom=%s blocked=%s, publishes local=%s",
+            self.mission_goal_topic,
+            self.odom_topic,
+            self.bridge_blocked_topic,
+            self.local_goal_topic,
+        )
+
+    @staticmethod
+    def distance_xy(a, b):
+        dx = a.x - b.x
+        dy = a.y - b.y
+        return math.sqrt(dx * dx + dy * dy)
+
+    @staticmethod
+    def wrap_angle(angle):
+        return math.atan2(math.sin(angle), math.cos(angle))
+
+    @staticmethod
+    def yaw_to_goal(start, goal):
+        return math.atan2(goal.y - start.y, goal.x - start.x)
+
+    @staticmethod
+    def unit_xy(start, goal):
+        dx = goal.x - start.x
+        dy = goal.y - start.y
+        dist = math.sqrt(dx * dx + dy * dy)
+        if dist <= 1.0e-9:
+            return 1.0, 0.0
+        return dx / dist, dy / dist
+
+    @staticmethod
+    def rotate_to_path_frame(point, origin, ux, uy):
+        dx = point[0] - origin[0]
+        dy = point[1] - origin[1]
+        return dx * ux + dy * uy, -dx * uy + dy * ux
+
+    @staticmethod
+    def rotate_from_path_frame(path_point, origin, ux, uy):
+        along, lateral = path_point
+        return origin[0] + along * ux - lateral * uy, origin[1] + along * uy + lateral * ux
+
+    def make_pose(self, x, y, z, yaw=0.0):
+        pose = PoseStamped()
+        pose.header.stamp = rospy.Time.now()
+        pose.header.frame_id = self.world_frame
+        pose.pose.position.x = x
+        pose.pose.position.y = y
+        pose.pose.position.z = z
+        pose.pose.orientation.z = math.sin(yaw / 2.0)
+        pose.pose.orientation.w = math.cos(yaw / 2.0)
+        return pose
+
+    def planning_altitude(self):
+        if self.direct_reference_enabled and math.isfinite(self.direct_altitude):
+            return self.direct_altitude
+        return self.altitude
+
+    def clamp_candidate_altitude(self, z):
+        low = self.candidate_min_altitude
+        high = self.candidate_max_altitude
+        if high < low:
+            low, high = high, low
+        return max(low, min(high, z))
+
+    def candidate_altitudes(self, base_altitude=None):
+        if base_altitude is None or not math.isfinite(base_altitude):
+            base_altitude = self.planning_altitude()
+        base = self.clamp_candidate_altitude(base_altitude)
+        max_climb = self.max_candidate_climb_delta
+        if math.isfinite(max_climb):
+            ceiling = self.clamp_candidate_altitude(base + max(0.0, max_climb))
+        else:
+            ceiling = None
+        altitudes = []
+        for offset in self.candidate_vertical_offsets:
+            try:
+                z = self.clamp_candidate_altitude(base + float(offset))
+            except (TypeError, ValueError):
+                continue
+            if ceiling is not None and z > ceiling + 1.0e-6:
+                continue
+            if any(abs(z - existing) <= 1.0e-3 for existing in altitudes):
+                continue
+            altitudes.append(z)
+        if not altitudes:
+            altitudes.append(base)
+        return altitudes
+
+    def filtered_escape_altitudes(self, current, altitudes):
+        if not math.isfinite(current.z):
+            return list(altitudes)
+        max_climb = max(0.0, self.max_escape_climb_delta)
+        ceiling = self.clamp_candidate_altitude(current.z + max_climb)
+        filtered = []
+        for altitude in altitudes:
+            try:
+                z = self.clamp_candidate_altitude(float(altitude))
+            except (TypeError, ValueError):
+                continue
+            if z > ceiling + 1.0e-6:
+                continue
+            if any(abs(z - existing) <= 1.0e-3 for existing in filtered):
+                continue
+            filtered.append(z)
+        if filtered:
+            return filtered
+        return [self.clamp_candidate_altitude(current.z)]
+
+    def mission_goal_altitude_band(self, current, final_goal):
+        if final_goal is None:
+            return None
+        target = final_goal.pose.position
+        if not math.isfinite(target.z):
+            return None
+        soft_radius = max(0.0, self.goal_altitude_soft_radius)
+        hard_radius = max(0.0, min(self.goal_altitude_hard_radius, soft_radius))
+        if soft_radius <= 1.0e-6:
+            return None
+        dist = self.distance_xy(current, target)
+        hard_margin = max(0.0, self.goal_altitude_hard_margin)
+        soft_margin = max(hard_margin, self.goal_altitude_soft_margin)
+        if dist >= soft_radius:
+            margin = soft_margin
+        elif dist <= hard_radius or soft_radius <= hard_radius + 1.0e-6:
+            margin = hard_margin
+        else:
+            ratio = (dist - hard_radius) / max(1.0e-6, soft_radius - hard_radius)
+            margin = hard_margin + ratio * (soft_margin - hard_margin)
+        low = self.clamp_candidate_altitude(target.z - margin)
+        high = self.clamp_candidate_altitude(target.z + margin)
+        if high < low:
+            low, high = high, low
+        return (low, high)
+
+    def clamp_to_goal_altitude_band(self, current, final_goal, z):
+        if not math.isfinite(z):
+            return z
+        z = self.clamp_candidate_altitude(z)
+        band = self.mission_goal_altitude_band(current, final_goal)
+        if band is None:
+            return z
+        return max(band[0], min(band[1], z))
+
+    def filter_altitudes_to_goal_band(self, current, final_goal, altitudes):
+        band = self.mission_goal_altitude_band(current, final_goal)
+        if band is None:
+            return list(altitudes)
+        filtered = []
+        for altitude in altitudes:
+            try:
+                z = self.clamp_candidate_altitude(float(altitude))
+            except (TypeError, ValueError):
+                continue
+            if z < band[0] - 1.0e-6 or z > band[1] + 1.0e-6:
+                continue
+            if any(abs(z - existing) <= 1.0e-3 for existing in filtered):
+                continue
+            filtered.append(z)
+        if filtered:
+            return filtered
+        fallback = current.z if math.isfinite(current.z) else self.planning_altitude()
+        return [self.clamp_to_goal_altitude_band(current, final_goal, fallback)]
+
+    def straight_goal(self, current, final_goal):
+        final = final_goal.pose.position
+        dist = self.distance_xy(current, final)
+        if dist <= self.local_step:
+            x = final.x
+            y = final.y
+        else:
+            ux, uy = self.unit_xy(current, final)
+            x = current.x + ux * self.local_step
+            y = current.y + uy * self.local_step
+        target_z = self.clamp_to_goal_altitude_band(
+            current,
+            final_goal,
+            current.z if math.isfinite(current.z) else self.planning_altitude()
+        )
+        return self.make_pose(x, y, target_z, self.yaw_to_goal(current, final))
+
+    def tree_path_points(self, current, final_goal):
+        if not self.sim_tree_planner_enabled or not self.tree_positions:
+            return None
+        final = final_goal.pose.position
+        total_dist = self.distance_xy(current, final)
+        if total_dist <= 1.0e-6:
+            return None
+
+        ux, uy = self.unit_xy(current, final)
+        origin = (current.x, current.y)
+        forward_max = total_dist + self.tree_goal_margin
+        lateral = max(self.tree_search_lateral_limit, self.tree_clearance * 3.0)
+        res = max(0.1, self.tree_grid_resolution)
+        nx = int(math.ceil(forward_max / res)) + 1
+        ny = int(math.ceil(2.0 * lateral / res)) + 1
+        start = (0, int(round(lateral / res)))
+        goal = (int(round(total_dist / res)), int(round(lateral / res)))
+
+        occupied = set()
+        clearance_cells = int(math.ceil(self.tree_clearance / res))
+        clearance_sq = self.tree_clearance * self.tree_clearance
+        for tree in self.tree_positions:
+            along, side = self.rotate_to_path_frame(tree, origin, ux, uy)
+            if along < -self.tree_clearance or along > forward_max + self.tree_clearance:
+                continue
+            if abs(side) > lateral + self.tree_clearance:
+                continue
+            cx = int(round(along / res))
+            cy = int(round((side + lateral) / res))
+            for ix in range(max(0, cx - clearance_cells), min(nx, cx + clearance_cells + 1)):
+                wx = ix * res
+                for iy in range(max(0, cy - clearance_cells), min(ny, cy + clearance_cells + 1)):
+                    wy = iy * res - lateral
+                    if (wx - along) ** 2 + (wy - side) ** 2 <= clearance_sq:
+                        occupied.add((ix, iy))
+
+        def nearest_free(cell):
+            if cell not in occupied:
+                return cell
+            queue = [cell]
+            seen = {cell}
+            directions = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+            while queue:
+                base = queue.pop(0)
+                for dx, dy in directions:
+                    nxt = (base[0] + dx, base[1] + dy)
+                    if nxt in seen:
+                        continue
+                    seen.add(nxt)
+                    if not (0 <= nxt[0] < nx and 0 <= nxt[1] < ny):
+                        continue
+                    if nxt not in occupied:
+                        return nxt
+                    queue.append(nxt)
+            return None
+
+        start = nearest_free(start)
+        goal = nearest_free(goal)
+        if start is None or goal is None:
+            return None
+
+        directions = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+        open_set = [(0.0, start)]
+        came_from = {start: None}
+        cost = {start: 0.0}
+        center_y = lateral / res
+        while open_set:
+            _, cell = heapq.heappop(open_set)
+            if cell == goal:
+                break
+            for dx, dy in directions:
+                nxt = (cell[0] + dx, cell[1] + dy)
+                if not (0 <= nxt[0] < nx and 0 <= nxt[1] < ny) or nxt in occupied:
+                    continue
+                step = math.hypot(dx, dy)
+                lateral_penalty = 0.01 * abs(nxt[1] - center_y)
+                next_cost = cost[cell] + step + lateral_penalty
+                if next_cost < cost.get(nxt, float("inf")):
+                    cost[nxt] = next_cost
+                    came_from[nxt] = cell
+                    heuristic = math.hypot(nxt[0] - goal[0], nxt[1] - goal[1])
+                    heapq.heappush(open_set, (next_cost + heuristic, nxt))
+
+        if goal not in came_from:
+            rospy.logwarn_throttle(2.0, "Tree model planner found no path to mission goal")
+            return None
+
+        path = []
+        cell = goal
+        while cell is not None:
+            path.append(cell)
+            cell = came_from[cell]
+        path.reverse()
+        return [
+            self.rotate_from_path_frame((cell[0] * res, cell[1] * res - lateral), origin, ux, uy)
+            for cell in path
+        ]
+
+    def tree_path_goal(self, current, final_goal):
+        path = self.tree_path_points(current, final_goal)
+        if not path:
+            return None
+        final = final_goal.pose.position
+        total_dist = self.distance_xy(current, final)
+
+        target_distance = min(self.local_step, total_dist)
+        chosen = path[-1]
+        cumulative = 0.0
+        last = (current.x, current.y)
+        for point in path:
+            cumulative += math.hypot(point[0] - last[0], point[1] - last[1])
+            last = point
+            if cumulative >= target_distance:
+                chosen = point
+                break
+        target_z = self.clamp_to_goal_altitude_band(
+            current,
+            final_goal,
+            current.z if math.isfinite(current.z) else self.planning_altitude()
+        )
+        return self.make_pose(chosen[0], chosen[1], target_z, self.yaw_to_goal(current, final))
+
+    def local_grid_path_points(self, current, final_goal):
+        if not self.local_grid_planner_enabled:
+            return None
+        if self.cloud_stamp_lag_excessive():
+            rospy.logwarn_throttle(
+                2.0,
+                "Skipping local grid planner because cloud header lag %.2fs exceeds %.2fs",
+                self.latest_cloud_header_lag,
+                self.max_cloud_stamp_lag,
+            )
+            return None
+        with self.lock:
+            cloud = None if self.latest_cloud_points is None else list(self.latest_cloud_points)
+        if cloud is None:
+            return None
+
+        final = final_goal.pose.position
+        total_dist = self.distance_xy(current, final)
+        if total_dist <= 1.0e-6:
+            return None
+
+        ux, uy = self.unit_xy(current, final)
+        origin = (current.x, current.y)
+        res = max(0.2, self.local_grid_resolution)
+        z_res = max(0.2, self.local_grid_z_resolution)
+        horizon = min(max(res, self.local_grid_horizon), total_dist)
+        lateral = max(res, self.local_grid_lateral_limit)
+        clearance = max(0.1, self.local_grid_clearance)
+        z_clearance = max(0.1, self.local_grid_vertical_clearance)
+
+        preferred_altitude = current.z if math.isfinite(current.z) else self.planning_altitude()
+        altitudes = self.candidate_altitudes(preferred_altitude)
+        if math.isfinite(current.z):
+            altitudes.append(self.clamp_candidate_altitude(current.z))
+        altitudes.append(self.clamp_candidate_altitude(self.planning_altitude()))
+        altitudes = self.filter_altitudes_to_goal_band(current, final_goal, altitudes)
+        z_min = max(self.candidate_min_altitude, min(altitudes) - z_clearance)
+        z_max = min(self.candidate_max_altitude, max(altitudes) + z_clearance)
+        if z_max < z_min:
+            z_min, z_max = z_max, z_min
+
+        nx = int(math.ceil(horizon / res)) + 1
+        ny = int(math.ceil(2.0 * lateral / res)) + 1
+        nz = int(math.ceil((z_max - z_min) / z_res)) + 1
+        if nx <= 1 or ny <= 1 or nz <= 0:
+            return None
+
+        def z_to_idx(z):
+            return int(round((self.clamp_candidate_altitude(z) - z_min) / z_res))
+
+        def cell_to_world(cell):
+            ix, iy, iz = cell
+            along = ix * res
+            side = iy * res - lateral
+            z = z_min + iz * z_res
+            x, y = self.rotate_from_path_frame((along, side), origin, ux, uy)
+            return x, y, self.clamp_candidate_altitude(z)
+
+        start = (0, int(round(lateral / res)), max(0, min(nz - 1, z_to_idx(current.z))))
+        goal_x = int(round(horizon / res))
+        preferred_goal_z = max(0, min(nz - 1, z_to_idx(preferred_altitude)))
+        goal_zs = []
+        for altitude in self.candidate_altitudes(preferred_altitude):
+            idx = max(0, min(nz - 1, z_to_idx(altitude)))
+            if idx not in goal_zs:
+                goal_zs.append(idx)
+        if preferred_goal_z not in goal_zs:
+            goal_zs.insert(0, preferred_goal_z)
+        goal_sides = [0.0]
+        side_step = max(2.0 * res, 2.0)
+        side = side_step
+        while side <= lateral + 1.0e-6:
+            goal_sides.extend([-side, side])
+            side += side_step
+        raw_goals = []
+        for side in goal_sides:
+            side_idx = int(round((side + lateral) / res))
+            for goal_z in goal_zs:
+                raw_goals.append((goal_x, side_idx, goal_z))
+
+        occupied = set()
+        inflate_xy = int(math.ceil(clearance / res))
+        inflate_z = int(math.ceil(z_clearance / z_res))
+        clearance_sq = clearance * clearance
+        for point in cloud:
+            if point[2] < self.candidate_min_world_z:
+                continue
+            along, side = self.rotate_to_path_frame(point, origin, ux, uy)
+            if along < -clearance or along > horizon + clearance:
+                continue
+            if abs(side) > lateral + clearance:
+                continue
+            if point[2] < z_min - z_clearance or point[2] > z_max + z_clearance:
+                continue
+            cx = int(round(along / res))
+            cy = int(round((side + lateral) / res))
+            cz = int(round((point[2] - z_min) / z_res))
+            for ix in range(max(0, cx - inflate_xy), min(nx, cx + inflate_xy + 1)):
+                wx = ix * res
+                for iy in range(max(0, cy - inflate_xy), min(ny, cy + inflate_xy + 1)):
+                    wy = iy * res - lateral
+                    if (wx - along) ** 2 + (wy - side) ** 2 > clearance_sq:
+                        continue
+                    for iz in range(max(0, cz - inflate_z), min(nz, cz + inflate_z + 1)):
+                        if abs((z_min + iz * z_res) - point[2]) <= z_clearance:
+                            occupied.add((ix, iy, iz))
+
+        def nearest_free(cell):
+            if cell not in occupied:
+                return cell
+            queue = [cell]
+            seen = {cell}
+            directions = [
+                (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0),
+                (0, 0, 1), (0, 0, -1),
+            ]
+            while queue:
+                base = queue.pop(0)
+                for dx, dy, dz in directions:
+                    nxt = (base[0] + dx, base[1] + dy, base[2] + dz)
+                    if nxt in seen:
+                        continue
+                    seen.add(nxt)
+                    if not (0 <= nxt[0] < nx and 0 <= nxt[1] < ny and 0 <= nxt[2] < nz):
+                        continue
+                    if nxt not in occupied:
+                        return nxt
+                    queue.append(nxt)
+            return None
+
+        start = nearest_free(start)
+        goals = []
+        for raw_goal in raw_goals:
+            goal = nearest_free(raw_goal)
+            if goal is None:
+                continue
+            if goal not in goals:
+                goals.append(goal)
+        if start is None or not goals:
+            return None
+        goal_set = set(goals)
+
+        directions = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    if dx == 0 and dy == 0 and dz == 0:
+                        continue
+                    directions.append((dx, dy, dz))
+
+        open_set = [(0.0, start)]
+        came_from = {start: None}
+        cost = {start: 0.0}
+        center_y = lateral / res
+        center_z = preferred_goal_z
+        visited = 0
+        reached_goal = None
+        while open_set and visited < self.local_grid_max_nodes:
+            _, cell = heapq.heappop(open_set)
+            visited += 1
+            if cell in goal_set:
+                reached_goal = cell
+                break
+            for dx, dy, dz in directions:
+                nxt = (cell[0] + dx, cell[1] + dy, cell[2] + dz)
+                if not (0 <= nxt[0] < nx and 0 <= nxt[1] < ny and 0 <= nxt[2] < nz):
+                    continue
+                if dx < 0 and not self.local_grid_allow_reverse:
+                    continue
+                if nxt in occupied:
+                    continue
+                step = math.sqrt((dx * res) ** 2 + (dy * res) ** 2 + (dz * z_res) ** 2)
+                lateral_penalty = self.local_grid_lateral_penalty * abs(nxt[1] - center_y)
+                vertical_penalty = self.local_grid_vertical_penalty * abs(nxt[2] - center_z)
+                reverse_penalty = 0.5 if dx < 0 else 0.0
+                next_cost = cost[cell] + step + lateral_penalty + vertical_penalty + reverse_penalty
+                if next_cost < cost.get(nxt, float("inf")):
+                    cost[nxt] = next_cost
+                    came_from[nxt] = cell
+                    heuristic = min(
+                        math.sqrt(
+                            ((nxt[0] - goal[0]) * res) ** 2
+                            + ((nxt[1] - goal[1]) * res) ** 2
+                            + ((nxt[2] - goal[2]) * z_res) ** 2
+                        )
+                        for goal in goals
+                    )
+                    heapq.heappush(open_set, (next_cost + heuristic, nxt))
+
+        if reached_goal is None or reached_goal not in came_from:
+            rospy.logwarn_throttle(2.0, "Local grid planner found no path in %.1fm horizon", horizon)
+            return None
+
+        path = []
+        cell = reached_goal
+        while cell is not None:
+            path.append(cell)
+            cell = came_from[cell]
+        path.reverse()
+        return [cell_to_world(cell) for cell in path]
+
+    def local_grid_goal(self, current, max_lookahead):
+        path = self.local_grid_path_points(current, self.final_goal)
+        if not path:
+            return None
+        target_distance = max(
+            max(0.8, 2.0 * self.local_grid_resolution),
+            max(0.8, self.direct_path_min_lookahead),
+            max(0.8, max_lookahead),
+        )
+        chosen = None
+        cumulative_xy = 0.0
+        last = (current.x, current.y, current.z)
+        now = rospy.Time.now()
+        min_xy_progress = max(0.1, self.local_grid_min_xy_progress)
+        for point in path:
+            cumulative_xy += math.hypot(point[0] - last[0], point[1] - last[1])
+            last = point
+            if cumulative_xy < max(0.5, self.local_grid_resolution):
+                continue
+            xy_progress = math.hypot(point[0] - current.x, point[1] - current.y)
+            z_progress = abs(point[2] - current.z) if math.isfinite(current.z) else 0.0
+            if xy_progress < min_xy_progress:
+                vertical_transition_ok = (
+                    z_progress >= self.local_grid_min_vertical_step
+                    and cumulative_xy >= max(
+                        self.local_grid_vertical_escape_xy_progress,
+                        0.3 * self.local_grid_resolution,
+                    )
+                )
+                if not vertical_transition_ok:
+                    continue
+            if self.candidate_recently_rejected(point[0], point[1], now, point[2]):
+                continue
+            start = (current.x, current.y, current.z)
+            if self.planned_path_clearance(start, point) < self.candidate_min_clearance:
+                if (
+                    not self.relaxed_escape_enabled
+                    or not self.local_escape_step_improves_clearance(current, point)
+                ):
+                    continue
+                self.relaxed_escape_goal = (point[0], point[1], point[2], rospy.Time.now())
+                rospy.logwarn_throttle(
+                    1.0,
+                    "Using tight-clearance local grid escape step toward %.2f %.2f %.2f",
+                    point[0],
+                    point[1],
+                    point[2],
+                )
+            along, side = self.rotate_to_path_frame(
+                point,
+                (current.x, current.y),
+                *self.unit_xy(current, self.final_goal.pose.position),
+            )
+            if abs(side) > self.local_grid_target_lateral_limit:
+                continue
+            chosen = point
+            if cumulative_xy >= target_distance:
+                break
+        if chosen is None:
+            rospy.logwarn_throttle(
+                2.0,
+                "Local grid path exists but no horizontally progressive next step was clear",
+            )
+            return None
+        final = self.final_goal.pose.position
+        return self.make_pose(chosen[0], chosen[1], chosen[2], self.yaw_to_goal(current, final))
+
+    def direct_path_goal(self, current, max_lookahead):
+        if not self.direct_path_follow_enabled or self.final_goal is None:
+            return None
+        grid_goal = self.local_grid_goal(current, max_lookahead)
+        if grid_goal is not None:
+            return grid_goal
+        path = self.tree_path_points(current, self.final_goal)
+        if not path:
+            return None
+        target_distance = max(self.direct_path_min_lookahead, max_lookahead)
+        chosen = None
+        cumulative = 0.0
+        last = (current.x, current.y)
+        start = (current.x, current.y, current.z)
+        with self.lock:
+            cloud = None if self.latest_cloud_points is None else list(self.latest_cloud_points)
+        for point in path:
+            cumulative += math.hypot(point[0] - last[0], point[1] - last[1])
+            last = point
+            target_z = self.clamp_to_goal_altitude_band(
+                current,
+                self.final_goal,
+                current.z if math.isfinite(current.z) else self.planning_altitude()
+            )
+            end = (point[0], point[1], target_z)
+            if self.planned_path_clearance(start, end, cloud) < self.candidate_min_clearance:
+                continue
+            chosen = point
+            if cumulative >= target_distance:
+                break
+        if chosen is None:
+            return None
+        final = self.final_goal.pose.position
+        return self.make_pose(chosen[0], chosen[1], target_z, self.yaw_to_goal(current, final))
+
+    def bypass_goal(self, current, final_goal):
+        final = final_goal.pose.position
+        ux, uy = self.unit_xy(current, final)
+        lx, ly = -uy, ux
+        offset = self.bypass_offsets[self.bypass_index % len(self.bypass_offsets)]
+        self.bypass_index += 1
+        forward = min(self.forward_step, max(self.local_step, self.distance_xy(current, final)))
+        x = current.x + ux * forward + lx * offset
+        y = current.y + uy * forward + ly * offset
+        target_z = self.clamp_to_goal_altitude_band(
+            current,
+            final_goal,
+            current.z if math.isfinite(current.z) else self.planning_altitude()
+        )
+        return self.make_pose(x, y, target_z, self.yaw_to_goal(current, final))
+
+    def near_mission_start(self, current):
+        if self.mission_start_position is None:
+            return False
+        if self.mission_start_time is not None and self.startup_escape_duration > 0.0:
+            age = (rospy.Time.now() - self.mission_start_time).to_sec()
+            if age > self.startup_escape_duration:
+                return False
+        return self.distance_xy(current, self.mission_start_position) <= self.startup_escape_radius
+
+    def scored_escape_goal(self, current, final_goal, now, along_offsets, lateral_offsets, altitudes, vertical_bonus):
+        final = final_goal.pose.position
+        ux, uy = self.unit_xy(current, final)
+        origin = (current.x, current.y)
+        yaw = self.yaw_to_goal(current, final)
+        start = (current.x, current.y, current.z)
+        with self.lock:
+            cloud = None if self.latest_cloud_points is None else list(self.latest_cloud_points)
+        best_goal = None
+        best_clearance = -1.0
+        best_score = -1.0
+        lateral_penalty_weight = max(0.0, self.escape_lateral_penalty)
+        angle_penalty_weight = max(0.0, self.escape_angle_penalty)
+        for along in along_offsets:
+            try:
+                along = float(along)
+            except (TypeError, ValueError):
+                continue
+            for side in lateral_offsets:
+                try:
+                    side = float(side)
+                except (TypeError, ValueError):
+                    continue
+                x, y = self.rotate_from_path_frame((along, side), origin, ux, uy)
+                for altitude in altitudes:
+                    try:
+                        z = self.clamp_candidate_altitude(float(altitude))
+                    except (TypeError, ValueError):
+                        continue
+                    if self.candidate_recently_rejected(x, y, now, z):
+                        continue
+                    end = (x, y, z)
+                    path_clearance = self.planned_path_clearance(start, end, cloud)
+                    if path_clearance < self.candidate_min_clearance:
+                        continue
+                    clearance = min(path_clearance, self.point_clearance(end, cloud))
+                    vertical_delta = abs(z - current.z) if math.isfinite(current.z) else 0.0
+                    progress = self.distance_xy(current, final) - math.hypot(final.x - x, final.y - y)
+                    lateral_penalty = lateral_penalty_weight * abs(side)
+                    angle_deg = math.degrees(math.atan2(side, max(abs(along), 1.0e-6)))
+                    angle_penalty = angle_penalty_weight * abs(angle_deg) / 45.0
+                    score = (
+                        clearance
+                        + vertical_bonus * vertical_delta
+                        + 0.15 * progress
+                        - lateral_penalty
+                        - angle_penalty
+                    )
+                    if score > best_score:
+                        best_score = score
+                        best_clearance = clearance
+                        best_goal = self.make_pose(x, y, z, yaw)
+        return best_goal, best_clearance
+
+    def startup_escape_goal(self, current, final_goal, now):
+        if not self.startup_escape_enabled or not self.near_mission_start(current):
+            return None
+        altitudes = self.filtered_escape_altitudes(current, self.startup_escape_altitudes)
+        altitudes = self.filter_altitudes_to_goal_band(current, final_goal, altitudes)
+        best_goal, best_clearance = self.scored_escape_goal(
+            current,
+            final_goal,
+            now,
+            self.startup_escape_along_offsets,
+            self.startup_escape_lateral_offsets,
+            altitudes,
+            self.startup_escape_vertical_bonus,
+        )
+        if best_goal is not None:
+            p = best_goal.pose.position
+            rospy.logwarn_throttle(
+                1.0,
+                "Using startup escape corridor: %.2f %.2f %.2f clearance=%.2f",
+                p.x,
+                p.y,
+                p.z,
+                best_clearance,
+            )
+        return best_goal
+
+    def corridor_escape_goal(self, current, final_goal, now):
+        if not self.corridor_escape_enabled:
+            return None
+        lateral_offsets = [offset for offset in self.startup_escape_lateral_offsets if abs(float(offset)) <= 7.0]
+        if not lateral_offsets:
+            lateral_offsets = [3.0, -3.0, 5.0, -5.0]
+        along_offsets = [1.5, 2.5, 3.5]
+        altitudes = self.filtered_escape_altitudes(current, sorted(
+            self.candidate_altitudes(current.z if math.isfinite(current.z) else None),
+            key=lambda altitude: abs(altitude - current.z) if math.isfinite(current.z) else abs(altitude - self.planning_altitude()),
+        ))
+        altitudes = self.filter_altitudes_to_goal_band(current, final_goal, altitudes)
+        best_goal, best_clearance = self.scored_escape_goal(
+            current,
+            final_goal,
+            now,
+            along_offsets,
+            lateral_offsets,
+            altitudes,
+            self.corridor_escape_vertical_bonus,
+        )
+        if best_goal is not None:
+            p = best_goal.pose.position
+            rospy.logwarn_throttle(
+                1.0,
+                "Using corridor escape: %.2f %.2f %.2f clearance=%.2f",
+                p.x,
+                p.y,
+                p.z,
+                best_clearance,
+            )
+        return best_goal
+
+    @staticmethod
+    def transform_point(point, transform):
+        x, y, z = point
+        q = transform.transform.rotation
+        tx = 2.0 * (q.y * z - q.z * y)
+        ty = 2.0 * (q.z * x - q.x * z)
+        tz = 2.0 * (q.x * y - q.y * x)
+        rx = x + q.w * tx + (q.y * tz - q.z * ty)
+        ry = y + q.w * ty + (q.z * tx - q.x * tz)
+        rz = z + q.w * tz + (q.x * ty - q.y * tx)
+        t = transform.transform.translation
+        return (rx + t.x, ry + t.y, rz + t.z)
+
+    @staticmethod
+    def segment_distance(point, start, end):
+        px, py, pz = point
+        sx, sy, sz = start
+        ex, ey, ez = end
+        vx = ex - sx
+        vy = ey - sy
+        vz = ez - sz
+        wx = px - sx
+        wy = py - sy
+        wz = pz - sz
+        vv = vx * vx + vy * vy + vz * vz
+        if vv <= 1.0e-9:
+            t = 0.0
+        else:
+            t = max(0.0, min(1.0, (wx * vx + wy * vy + wz * vz) / vv))
+        cx = sx + t * vx
+        cy = sy + t * vy
+        cz = sz + t * vz
+        dx = px - cx
+        dy = py - cy
+        dz = pz - cz
+        return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+    @staticmethod
+    def segment_projection(point, start, end):
+        px, py, pz = point
+        sx, sy, sz = start
+        ex, ey, ez = end
+        vx = ex - sx
+        vy = ey - sy
+        vz = ez - sz
+        wx = px - sx
+        wy = py - sy
+        wz = pz - sz
+        vv = vx * vx + vy * vy + vz * vz
+        if vv <= 1.0e-9:
+            return 0.0
+        return max(0.0, min(1.0, (wx * vx + wy * vy + wz * vz) / vv))
+
+    def segment_clearance(self, start, end, cloud):
+        if not cloud:
+            return float("inf")
+        sx, sy, sz = start
+        ex, ey, ez = end
+        clearance = self.candidate_min_clearance
+        margin = self.candidate_vertical_margin
+        min_x = min(sx, ex) - clearance
+        max_x = max(sx, ex) + clearance
+        min_y = min(sy, ey) - clearance
+        max_y = max(sy, ey) + clearance
+        min_z = min(sz, ez) - margin
+        max_z = max(sz, ez) + margin
+        best = float("inf")
+        min_hits = max(1, self.candidate_min_hits_per_bin)
+        near_hits = max(1, min(min_hits, self.candidate_near_min_hits_per_bin))
+        near_distance = max(0.0, self.candidate_near_strict_distance)
+        bin_size = max(0.05, self.candidate_bin_size)
+        segment_len = math.sqrt(
+            (ex - sx) * (ex - sx)
+            + (ey - sy) * (ey - sy)
+            + (ez - sz) * (ez - sz)
+        )
+        hit_bins = {}
+        for point in cloud:
+            x, y, z = point
+            if z < self.candidate_min_world_z:
+                continue
+            if x < min_x or x > max_x or y < min_y or y > max_y or z < min_z or z > max_z:
+                continue
+            dist = self.segment_distance(point, start, end)
+            if dist < clearance:
+                along = self.segment_projection(point, start, end) * segment_len
+                required_hits = near_hits if along <= near_distance else min_hits
+                if required_hits <= 1:
+                    return dist
+                bin_idx = int(along / bin_size)
+                hit_bins[bin_idx] = hit_bins.get(bin_idx, 0) + 1
+                if hit_bins[bin_idx] >= required_hits:
+                    return dist
+                continue
+            if dist < best:
+                best = dist
+        return best
+
+    def cloud_is_stale(self, now=None):
+        if now is None:
+            now = rospy.Time.now()
+        with self.lock:
+            stamp = self.latest_cloud_stamp
+            has_points = self.latest_cloud_points is not None
+        if not has_points or stamp is None:
+            return True
+        if self.max_cloud_age <= 0.0:
+            return False
+        return (now - stamp).to_sec() > self.max_cloud_age
+
+    def cloud_stamp_lag_excessive(self):
+        if self.max_cloud_stamp_lag <= 0.0:
+            return False
+        with self.lock:
+            lag = self.latest_cloud_header_lag
+            has_points = self.latest_cloud_points is not None
+        if not has_points:
+            return True
+        return lag > self.max_cloud_stamp_lag
+
+    def usable_cloud_points(self, warn_context=None):
+        with self.lock:
+            cloud = None if self.latest_cloud_points is None else list(self.latest_cloud_points)
+            stamp = self.latest_cloud_stamp
+            header_lag = self.latest_cloud_header_lag
+        if cloud is None or stamp is None:
+            return None
+        age = (rospy.Time.now() - stamp).to_sec()
+        lag_excessive = self.max_cloud_stamp_lag > 0.0 and header_lag > self.max_cloud_stamp_lag
+        age_stale = self.max_cloud_age > 0.0 and age > self.max_cloud_age
+        if age_stale or lag_excessive:
+            if warn_context:
+                reasons = []
+                if age_stale:
+                    reasons.append("age %.2fs > %.2fs" % (age, self.max_cloud_age))
+                if lag_excessive:
+                    reasons.append(
+                        "header lag %.2fs > %.2fs" % (header_lag, self.max_cloud_stamp_lag)
+                    )
+                rospy.logwarn_throttle(
+                    2.0,
+                    "Ignoring stale mission cloud for %s (%s)",
+                    warn_context,
+                    ", ".join(reasons),
+                )
+            return None
+        return cloud
+
+    def planned_path_segments(self, start, end):
+        sx, sy, sz = start
+        ex, ey, ez = end
+        if (
+            self.direct_goal_altitude_gate_enabled
+            and math.isfinite(sz)
+            and math.isfinite(ez)
+            and abs(ez - sz) > self.direct_goal_altitude_gate_tolerance
+        ):
+            mid = (sx, sy, ez)
+            segments = []
+            if abs(ez - sz) > 1.0e-6:
+                segments.append((start, mid))
+            if math.hypot(ex - sx, ey - sy) > 1.0e-6:
+                segments.append((mid, end))
+            if segments:
+                return segments
+        return [(start, end)]
+
+    def planned_path_clearance(self, start, end, cloud=None):
+        use_cloud = cloud
+        if use_cloud is not None and (self.cloud_is_stale() or self.cloud_stamp_lag_excessive()):
+            use_cloud = None
+        if use_cloud is None:
+            use_cloud = self.usable_cloud_points()
+        clearances = []
+        for seg_start, seg_end in self.planned_path_segments(start, end):
+            if not self.tree_segment_clear(seg_start, seg_end):
+                return 0.0
+            if use_cloud is None:
+                if not self.direct_reference_clear(seg_start, seg_end):
+                    return 0.0
+                clearances.append(float("inf"))
+                continue
+            clearance = self.segment_clearance(seg_start, seg_end, use_cloud)
+            if clearance < self.candidate_min_clearance:
+                return clearance
+            clearances.append(clearance)
+        if not clearances:
+            return 0.0
+        return min(clearances)
+
+    def point_clearance(self, point, cloud):
+        if cloud is not None and (self.cloud_is_stale() or self.cloud_stamp_lag_excessive()):
+            cloud = None
+        px, py, pz = point
+        best = float("inf")
+        margin = self.candidate_vertical_margin
+        for obstacle in cloud or []:
+            x, y, z = obstacle
+            if z < self.candidate_min_world_z:
+                continue
+            if abs(z - pz) > margin:
+                continue
+            dist = math.sqrt((x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2)
+            if dist < best:
+                best = dist
+        if self.sim_tree_planner_enabled:
+            with self.lock:
+                trees = list(self.tree_positions)
+            for tree in trees:
+                trunk_top = 4.0 + self.local_grid_vertical_clearance
+                if pz <= trunk_top:
+                    dist = math.hypot(tree[0] - px, tree[1] - py)
+                    if dist < best:
+                        best = dist
+                treetop_dist = math.sqrt(
+                    (tree[0] - px) ** 2
+                    + (tree[1] - py) ** 2
+                    + (5.2 - pz) ** 2
+                ) - 1.5
+                if treetop_dist < best:
+                    best = treetop_dist
+        return best
+
+    def local_escape_step_improves_clearance(self, current, point):
+        cloud = self.usable_cloud_points("relaxed escape clearance check")
+        if cloud is None:
+            return False
+        start = (current.x, current.y, current.z)
+        current_clearance = self.point_clearance(start, cloud)
+        next_clearance = self.point_clearance(point, cloud)
+        return (
+            current_clearance < self.candidate_min_clearance
+            and next_clearance >= max(0.4, current_clearance + 0.10)
+        )
+
+    @staticmethod
+    def segment_distance_xy(point, start, end):
+        px, py = point
+        sx, sy = start
+        ex, ey = end
+        vx = ex - sx
+        vy = ey - sy
+        wx = px - sx
+        wy = py - sy
+        vv = vx * vx + vy * vy
+        if vv <= 1.0e-9:
+            t = 0.0
+        else:
+            t = max(0.0, min(1.0, (wx * vx + wy * vy) / vv))
+        cx = sx + t * vx
+        cy = sy + t * vy
+        return math.hypot(px - cx, py - cy)
+
+    def tree_segment_clear(self, start, end):
+        if not self.sim_tree_planner_enabled:
+            return True
+        with self.lock:
+            trees = list(self.tree_positions)
+        if not trees:
+            return True
+        clearance = max(self.direct_tree_clearance, self.tree_clearance)
+        sx, sy, sz = start
+        ex, ey, ez = end
+        segment_len = math.sqrt((ex - sx) ** 2 + (ey - sy) ** 2 + (ez - sz) ** 2)
+        samples = max(2, int(math.ceil(segment_len / 0.5)) + 1)
+        trunk_top = 4.0 + self.local_grid_vertical_clearance
+        treetop_radius = 1.5 + clearance
+        for tree in trees:
+            tx, ty = tree
+            for idx in range(samples):
+                t = idx / max(1, samples - 1)
+                x = sx + (ex - sx) * t
+                y = sy + (ey - sy) * t
+                z = sz + (ez - sz) * t
+                if z <= trunk_top and math.hypot(tx - x, ty - y) < clearance:
+                    return False
+                if math.sqrt((tx - x) ** 2 + (ty - y) ** 2 + (5.2 - z) ** 2) < treetop_radius:
+                    return False
+        return True
+
+    def score_candidate(
+        self,
+        current,
+        final_goal,
+        cloud,
+        step,
+        angle_rad,
+        altitude,
+        min_progress,
+        max_lateral_offset,
+    ):
+        final = final_goal.pose.position
+        bx, by = self.unit_xy(current, final)
+        cos_a = math.cos(angle_rad)
+        sin_a = math.sin(angle_rad)
+        lateral_offset = abs(step * sin_a)
+        if max_lateral_offset > 0.0 and lateral_offset > max_lateral_offset:
+            return None
+        dx = bx * cos_a - by * sin_a
+        dy = bx * sin_a + by * cos_a
+        cand_x = current.x + dx * step
+        cand_y = current.y + dy * step
+        # Use the UAV's real odom z for the segment start so the clearance
+        # box covers the actual point cloud band around the flight height,
+        # even while MRS is still descending to the configured altitude.
+        start_z = current.z if math.isfinite(current.z) else self.altitude
+        start = (current.x, current.y, start_z)
+        end = (cand_x, cand_y, altitude)
+        clearance = self.planned_path_clearance(start, end, cloud)
+        if clearance < self.candidate_min_clearance:
+            return None
+        baseline = self.distance_xy(current, final)
+        remaining = math.hypot(final.x - cand_x, final.y - cand_y)
+        progress = baseline - remaining
+        if progress < min_progress and baseline > self.reached_radius:
+            return None
+        bounded_clearance = min(clearance, 5.0 * self.candidate_min_clearance)
+        preferred_altitude = current.z if math.isfinite(current.z) else self.planning_altitude()
+        vertical_penalty = self.candidate_vertical_penalty * abs(altitude - preferred_altitude)
+        lateral_penalty = self.candidate_lateral_penalty * lateral_offset
+        angle_penalty = self.candidate_angle_penalty * abs(math.degrees(angle_rad)) / 45.0
+        step_penalty = self.candidate_step_penalty * max(0.0, step - self.direct_lookahead)
+        angle_switch_penalty = 0.0
+        if self.last_candidate_angle_rad is not None:
+            threshold = math.radians(max(0.0, self.candidate_angle_switch_threshold_deg))
+            angle_delta = abs(angle_rad - self.last_candidate_angle_rad)
+            if angle_delta > threshold:
+                angle_switch_penalty = (
+                    self.candidate_angle_switch_penalty
+                    * ((angle_delta - threshold) / max(threshold, 1.0e-6))
+                )
+        score = (
+            progress
+            + self.candidate_clearance_weight * bounded_clearance
+            - vertical_penalty
+            - lateral_penalty
+            - angle_penalty
+            - step_penalty
+            - angle_switch_penalty
+        )
+        return {
+            "x": cand_x,
+            "y": cand_y,
+            "z": altitude,
+            "clearance": clearance,
+            "progress": progress,
+            "score": score,
+            "angle_switch_penalty": angle_switch_penalty,
+            "step": step,
+            "angle": angle_rad,
+        }
+
+    def cloud_candidate_goal(self, current, final_goal, force_lateral=False, escape=False):
+        if not self.cloud_candidates_enabled:
+            return None
+        now = rospy.Time.now()
+        self.prune_rejected_goals(now)
+        cloud = self.usable_cloud_points("cloud candidate scoring")
+        if cloud is None:
+            return None
+        min_forward_rad = math.radians(self.min_forward_angle_when_blocked_deg)
+        best = None
+        max_angle_deg = self.candidate_escape_max_angle_deg if escape else self.candidate_max_angle_deg
+        max_angle_rad = math.radians(max(0.0, min(180.0, max_angle_deg)))
+        min_progress = self.candidate_escape_min_progress if escape else self.candidate_min_progress
+        max_lateral_offset = (
+            self.candidate_escape_max_lateral_offset
+            if escape
+            else self.candidate_max_lateral_offset
+        )
+        altitudes = self.candidate_altitudes(current.z if math.isfinite(current.z) else None)
+        for step in self.candidate_step_sizes:
+            for angle_deg in self.candidate_angles_deg:
+                angle_rad = math.radians(angle_deg)
+                if abs(angle_rad) > max_angle_rad + 1.0e-6:
+                    continue
+                if force_lateral and abs(angle_rad) < min_forward_rad - 1.0e-6:
+                    continue
+                for altitude in altitudes:
+                    cand = self.score_candidate(
+                        current,
+                        final_goal,
+                        cloud,
+                        step,
+                        angle_rad,
+                        altitude,
+                        min_progress,
+                        max_lateral_offset,
+                    )
+                    if cand is None:
+                        continue
+                    if self.candidate_recently_rejected(cand["x"], cand["y"], now, cand["z"]):
+                        continue
+                    if best is None or cand["score"] > best["score"]:
+                        best = cand
+        if best is None:
+            if force_lateral:
+                rospy.logwarn_throttle(
+                    2.0,
+                    "Cloud lateral candidates all blocked; no safe detour found",
+                )
+            else:
+                rospy.logwarn_throttle(
+                    2.0,
+                    "Cloud candidates all blocked; no safe forward/lateral direction found",
+                )
+            return None
+        final = final_goal.pose.position
+        yaw = self.yaw_to_goal(current, final)
+        rospy.loginfo_throttle(
+            1.0,
+            "Cloud candidate step=%.2f angle=%.0fdeg z=%.2f progress=%.2f clearance=%.2f angle_penalty=%.2f force_lateral=%s",
+            best["step"],
+            math.degrees(best["angle"]),
+            best["z"],
+            best["progress"],
+            best["clearance"],
+            best["angle_switch_penalty"],
+            force_lateral,
+        )
+        self.last_candidate_angle_rad = best["angle"]
+        return self.make_pose(best["x"], best["y"], best["z"], yaw)
+
+    def pose_path_clear(self, current, goal):
+        if goal is None:
+            return False
+        start_z = current.z if math.isfinite(current.z) else self.altitude
+        start = (current.x, current.y, start_z)
+        p = goal.pose.position
+        end = (p.x, p.y, p.z)
+        return self.direct_reference_clear(start, end)
+
+    def first_clear_goal(self, current, candidates):
+        now = rospy.Time.now()
+        for label, goal in candidates:
+            if goal is None:
+                continue
+            p = goal.pose.position
+            if self.candidate_recently_rejected(p.x, p.y, now, p.z):
+                rospy.logwarn_throttle(
+                    2.0,
+                    "Skipping recently blocked %s local goal: %.2f %.2f %.2f",
+                    label,
+                    p.x,
+                    p.y,
+                    p.z,
+                )
+                continue
+            if self.pose_path_clear(current, goal):
+                return goal
+            rospy.logwarn_throttle(
+                2.0,
+                "Rejecting %s local goal, path blocked below %.2fm: %.2f %.2f %.2f",
+                label,
+                self.candidate_min_clearance,
+                p.x,
+                p.y,
+                p.z,
+            )
+        return None
+
+    def active_goal_reached(self, current):
+        if self.active_goal is None:
+            return True
+        target = self.active_goal.pose.position
+        if self.distance_xy(current, target) > self.reached_radius:
+            return False
+        if (
+            self.direct_goal_altitude_gate_enabled
+            and math.isfinite(target.z)
+            and abs(target.z - current.z) > self.direct_goal_altitude_gate_tolerance
+        ):
+            return False
+        return True
+
+    def prune_rejected_goals(self, now):
+        if self.rejected_goal_timeout <= 0.0:
+            self.rejected_goals = []
+            return
+        self.rejected_goals = [
+            item for item in self.rejected_goals
+            if (now - item[2]).to_sec() < self.rejected_goal_timeout
+        ]
+
+    def candidate_recently_rejected(self, x, y, now, z=None):
+        self.prune_rejected_goals(now)
+        if self.rejected_goal_radius <= 0.0:
+            return False
+        radius2 = self.rejected_goal_radius * self.rejected_goal_radius
+        for item in self.rejected_goals:
+            rx, ry, stamp = item[:3]
+            rz = item[3] if len(item) > 3 else None
+            dx = x - rx
+            dy = y - ry
+            if dx * dx + dy * dy > radius2:
+                continue
+            if (
+                z is not None
+                and rz is not None
+                and not self.rejected_goal_ignore_z
+                and self.rejected_goal_vertical_radius > 0.0
+                and abs(z - rz) > self.rejected_goal_vertical_radius
+            ):
+                continue
+            return True
+        return False
+
+    def remember_rejected_goal(self, goal, now):
+        if goal is None or self.rejected_goal_timeout <= 0.0:
+            return
+        p = goal.pose.position
+        self.prune_rejected_goals(now)
+        self.rejected_goals.append((p.x, p.y, now, p.z))
+        rospy.logwarn(
+            "Rejecting blocked local goal for %.1fs: %.2f %.2f %.2f",
+            self.rejected_goal_timeout,
+            p.x,
+            p.y,
+            p.z,
+        )
+
+    def is_duplicate_mission_goal(self, msg, now):
+        if self.final_goal is None or self.last_mission_goal_time is None:
+            return False
+        if self.duplicate_goal_timeout <= 0.0:
+            return False
+        if (now - self.last_mission_goal_time).to_sec() > self.duplicate_goal_timeout:
+            return False
+        old = self.final_goal.pose.position
+        new = msg.pose.position
+        eps = self.duplicate_goal_epsilon
+        return (
+            abs(old.x - new.x) <= eps
+            and abs(old.y - new.y) <= eps
+            and abs(old.z - new.z) <= eps
+        )
+
+    def final_goal_reached(self, current):
+        if self.final_goal is None:
+            return False
+        target = self.final_goal.pose.position
+        if self.distance_xy(current, target) > self.mission_goal_reached_radius:
+            return False
+        if math.isfinite(target.z) and abs(target.z - current.z) > self.mission_goal_altitude_tolerance:
+            return False
+        return True
+
+    def update_progress(self, current, now):
+        if self.active_goal is None:
+            self.best_active_distance = float("inf")
+            self.last_progress_time = now
+            return
+        dist = self.distance_xy(current, self.active_goal.pose.position)
+        if dist + self.progress_epsilon < self.best_active_distance:
+            self.best_active_distance = dist
+            self.last_progress_time = now
+
+    def progress_stalled(self, now):
+        if self.active_goal is None or self.last_progress_time is None:
+            return False
+        return (now - self.last_progress_time).to_sec() >= self.progress_timeout
+
+    def choose_next_goal(self, current, now, force_bypass=False):
+        if self.final_goal is None:
+            return None
+        if self.final_goal_reached(current):
+            rospy.loginfo_throttle(2.0, "Mission goal reached")
+            return None
+        stalled = self.progress_stalled(now)
+        blocked = self.bridge_blocked
+        force_lateral = blocked or force_bypass or stalled
+        startup_escape = None
+        if force_lateral or self.near_mission_start(current):
+            startup_escape = self.startup_escape_goal(current, self.final_goal, now)
+            if startup_escape is not None and force_lateral:
+                return startup_escape
+        tree_goal = self.tree_path_goal(current, self.final_goal)
+        if tree_goal is not None:
+            tree_p = tree_goal.pose.position
+            tree_rejected = self.candidate_recently_rejected(tree_p.x, tree_p.y, now, tree_p.z)
+        else:
+            tree_rejected = False
+        if tree_goal is not None and not tree_rejected and self.pose_path_clear(current, tree_goal):
+            return tree_goal
+        if startup_escape is not None:
+            return startup_escape
+        cloud_goal = self.cloud_candidate_goal(
+            current, self.final_goal, force_lateral=force_lateral
+        )
+        if force_bypass or stalled or blocked:
+            if blocked:
+                self.bridge_blocked = False
+            self.last_bypass_time = now
+            startup_escape = self.startup_escape_goal(current, self.final_goal, now)
+            if startup_escape is not None:
+                return startup_escape
+            if cloud_goal is not None:
+                return cloud_goal
+            corridor_escape = self.corridor_escape_goal(current, self.final_goal, now)
+            if corridor_escape is not None:
+                return corridor_escape
+            escape_goal = self.cloud_candidate_goal(
+                current, self.final_goal, force_lateral=True, escape=True
+            )
+            if escape_goal is not None:
+                rospy.logwarn_throttle(2.0, "Using escape detour after blocked local goal")
+                return escape_goal
+            bypass_goal = self.bypass_goal(current, self.final_goal)
+            clear_goal = self.first_clear_goal(
+                current,
+                [("tree", tree_goal), ("bypass", bypass_goal)],
+            )
+            if clear_goal is None:
+                rospy.logwarn_throttle(2.0, "No safe local detour found; holding position")
+            return clear_goal
+        if cloud_goal is not None:
+            return cloud_goal
+        corridor_escape = self.corridor_escape_goal(current, self.final_goal, now)
+        if corridor_escape is not None:
+            return corridor_escape
+        escape_goal = self.cloud_candidate_goal(
+            current, self.final_goal, force_lateral=True, escape=True
+        )
+        if escape_goal is not None:
+            rospy.logwarn_throttle(2.0, "Using escape detour after forward candidates failed")
+            return escape_goal
+        straight_goal = self.straight_goal(current, self.final_goal)
+        clear_goal = self.first_clear_goal(
+            current,
+            [("tree", tree_goal), ("straight", straight_goal)],
+        )
+        if clear_goal is None:
+            rospy.logwarn_throttle(2.0, "No safe local goal found; holding position")
+        return clear_goal
+
+    def reset_active_goal(self, goal, now):
+        self.active_goal = goal
+        self.active_goal_time = now
+        self.last_publish_time = None
+        self.best_active_distance = float("inf")
+        self.last_progress_time = now
+
+    def direct_replan_due(self, now):
+        if self.last_direct_replan_time is None:
+            return True
+        return (now - self.last_direct_replan_time).to_sec() >= self.direct_replan_period
+
+    def remember_direct_replan(self, now):
+        self.last_direct_replan_time = now
+
+    def publish_active_goal(self, now):
+        if self.active_goal is None:
+            return
+        if (
+            self.last_publish_time is not None
+            and (now - self.last_publish_time).to_sec() < self.republish_period
+        ):
+            return
+        self.active_goal.header.stamp = now
+        self.local_goal_pub.publish(self.active_goal)
+        self.last_publish_time = now
+        p = self.active_goal.pose.position
+        rospy.loginfo("Published SUPER local goal: %.2f %.2f %.2f", p.x, p.y, p.z)
+
+    def publish_super_goal(self, now):
+        if self.final_goal is None:
+            return
+        if (
+            self.last_publish_time is not None
+            and (now - self.last_publish_time).to_sec() < self.republish_period
+        ):
+            return
+        goal = PoseStamped()
+        goal.header.stamp = now
+        goal.header.frame_id = self.world_frame
+        goal.pose = self.final_goal.pose
+        self.local_goal_pub.publish(goal)
+        self.last_publish_time = now
+        p = goal.pose.position
+        rospy.loginfo("Published SUPER mission goal: %.2f %.2f %.2f", p.x, p.y, p.z)
+
+    def ensure_reference_proxy(self):
+        if self.reference_proxy is not None:
+            return True
+        try:
+            rospy.wait_for_service(self.direct_reference_service, timeout=1.0)
+            self.reference_proxy = rospy.ServiceProxy(
+                self.direct_reference_service, ReferenceStampedSrv
+            )
+            rospy.loginfo("Connected direct reference service %s", self.direct_reference_service)
+            return True
+        except rospy.ROSException:
+            return False
+
+    def ensure_velocity_proxy(self):
+        if self.velocity_proxy is not None:
+            return True
+        try:
+            rospy.wait_for_service(self.direct_velocity_service, timeout=1.0)
+            self.velocity_proxy = rospy.ServiceProxy(
+                self.direct_velocity_service, VelocityReferenceStampedSrv
+            )
+            rospy.loginfo("Connected direct velocity service %s", self.direct_velocity_service)
+            return True
+        except rospy.ROSException:
+            return False
+
+    def ensure_switch_tracker_proxy(self):
+        if self.switch_tracker_proxy is not None:
+            return True
+        try:
+            rospy.wait_for_service(self.direct_switch_tracker_service, timeout=1.0)
+            self.switch_tracker_proxy = rospy.ServiceProxy(
+                self.direct_switch_tracker_service, StringSrv
+            )
+            return True
+        except rospy.ROSException:
+            return False
+
+    def ensure_velocity_tracker(self):
+        now = rospy.Time.now()
+        if self.velocity_tracker_requested and self.direct_tracker_refresh_period <= 0.0:
+            return True
+        if (
+            self.velocity_tracker_requested
+            and self.last_tracker_switch_time is not None
+            and (now - self.last_tracker_switch_time).to_sec() < self.direct_tracker_refresh_period
+        ):
+            return True
+        if not self.ensure_switch_tracker_proxy():
+            return False
+        try:
+            resp = self.switch_tracker_proxy(self.direct_velocity_tracker)
+            if resp.success:
+                self.velocity_tracker_requested = True
+                self.last_tracker_switch_time = now
+                rospy.loginfo_throttle(
+                    5.0,
+                    "Confirmed MRS tracker %s: %s",
+                    self.direct_velocity_tracker,
+                    resp.message,
+                )
+            else:
+                rospy.logwarn_throttle(
+                    1.0,
+                    "%s switch rejected: %s",
+                    self.direct_velocity_tracker,
+                    resp.message,
+                )
+            return bool(resp.success)
+        except rospy.ServiceException as exc:
+            rospy.logwarn_throttle(1.0, "%s switch failed: %s", self.direct_velocity_tracker, exc)
+            self.switch_tracker_proxy = None
+            return False
+
+    def ensure_hover_proxy(self):
+        if self.hover_proxy is not None:
+            return True
+        try:
+            rospy.wait_for_service(self.direct_hover_service, timeout=1.0)
+            self.hover_proxy = rospy.ServiceProxy(self.direct_hover_service, Trigger)
+            return True
+        except rospy.ROSException:
+            return False
+
+    def request_direct_hover_once(self, reason):
+        if self.direct_hover_requested:
+            return
+        self.direct_hover_requested = True
+        rospy.logwarn("Mission manager requesting hover: %s", reason)
+        if not self.ensure_hover_proxy():
+            return
+        try:
+            self.hover_proxy()
+        except rospy.ServiceException:
+            self.hover_proxy = None
+
+    def command_direct_hold(self, current, ref_z, reason):
+        rospy.logwarn_throttle(1.0, "Direct mode requesting hover: %s", reason)
+        self.request_direct_hover_once(reason)
+        if self.direct_command_mode == "velocity":
+            req = self.make_direct_velocity_request(0.0, 0.0, 0.0, ref_z, 0.0)
+            return self.send_direct_velocity(req)
+        req = self.make_direct_reference_request(current, current.x, current.y, ref_z, 0.0)
+        return self.send_direct_reference(req)
+
+    def command_velocity_escape(self, current, ref_z, reason):
+        if not self.velocity_escape_enabled or self.final_goal is None:
+            return False
+        if not self.has_recent_cloud():
+            return False
+        cloud = self.usable_cloud_points("velocity escape")
+        if cloud is None:
+            return False
+
+        final = self.final_goal.pose.position
+        base_yaw = self.yaw_to_goal(current, final)
+        # Try lateral exits first, then shallow diagonals, then reverse. Forward
+        # is last because the regular reference path already tried it.
+        angle_degs = [90.0, -90.0, 120.0, -120.0, 60.0, -60.0, 150.0, -150.0, 180.0, 0.0]
+        step = max(0.2, self.velocity_escape_step)
+        min_clearance = max(0.1, self.velocity_escape_min_clearance)
+        required_gain = max(0.0, self.velocity_escape_clearance_gain)
+        start = (current.x, current.y, current.z)
+        current_clearance = self.point_clearance(start, cloud)
+        best = None
+
+        for angle_deg in angle_degs:
+            yaw = base_yaw + math.radians(angle_deg)
+            ux = math.cos(yaw)
+            uy = math.sin(yaw)
+            end = (current.x + ux * step, current.y + uy * step, ref_z)
+            if not self.tree_segment_clear(start, end):
+                continue
+            path_clearance = self.segment_clearance(start, end, cloud)
+            end_clearance = self.point_clearance(end, cloud)
+            if path_clearance < min_clearance and end_clearance < current_clearance + required_gain:
+                continue
+            if end_clearance < max(min_clearance, current_clearance + required_gain):
+                continue
+            progress = self.distance_xy(current, final) - math.hypot(final.x - end[0], final.y - end[1])
+            score = end_clearance + 0.15 * progress - 0.002 * abs(angle_deg)
+            if best is None or score > best["score"]:
+                best = {
+                    "ux": ux,
+                    "uy": uy,
+                    "yaw": yaw,
+                    "path_clearance": path_clearance,
+                    "end_clearance": end_clearance,
+                    "progress": progress,
+                    "angle_deg": angle_deg,
+                    "score": score,
+                }
+
+        if best is None:
+            return False
+
+        speed = max(0.1, self.velocity_escape_speed)
+        rospy.logwarn_throttle(
+            1.0,
+            "Velocity escape: angle=%.0fdeg speed=%.2f clearance %.2f->%.2f path=%.2f reason=%s",
+            best["angle_deg"],
+            speed,
+            current_clearance,
+            best["end_clearance"],
+            best["path_clearance"],
+            reason,
+        )
+        req = self.make_direct_velocity_request(
+            best["ux"] * speed,
+            best["uy"] * speed,
+            0.0,
+            ref_z,
+            self.yaw_to_goal(current, final),
+        )
+        sent = self.send_direct_velocity(req)
+        if sent:
+            self.direct_hover_requested = False
+        return sent
+
+    def command_relaxed_escape_reference(self, current, ref_z, reason):
+        if not self.relaxed_escape_enabled:
+            return False
+        if self.relaxed_escape_goal is None:
+            return False
+        x, y, z, stamp = self.relaxed_escape_goal
+        if (rospy.Time.now() - stamp).to_sec() > 3.0:
+            self.relaxed_escape_goal = None
+            return False
+        yaw = self.yaw_to_goal(current, self.final_goal.pose.position) if self.final_goal else 0.0
+        rospy.logwarn_throttle(
+            1.0,
+            "Sending relaxed escape reference %.2f %.2f %.2f reason=%s",
+            x,
+            y,
+            z,
+            reason,
+        )
+        req = self.make_direct_reference_request(
+            current,
+            x,
+            y,
+            self.clamped_direct_reference_z(current, z if math.isfinite(z) else ref_z),
+            yaw,
+        )
+        sent = self.send_direct_reference(req)
+        if sent:
+            self.direct_hover_requested = False
+        return sent
+
+    def relaxed_escape_matches(self, target):
+        if self.relaxed_escape_goal is None or target is None:
+            return False
+        x, y, z, stamp = self.relaxed_escape_goal
+        if (rospy.Time.now() - stamp).to_sec() > 3.0:
+            self.relaxed_escape_goal = None
+            return False
+        return (
+            abs(target.x - x) <= 0.25
+            and abs(target.y - y) <= 0.25
+            and abs(target.z - z) <= 0.25
+        )
+
+    def relaxed_escape_lookahead(self, current, target, lookahead):
+        if not self.relaxed_escape_enabled:
+            return None
+        if not self.relaxed_escape_matches(target):
+            return None
+        cloud = self.usable_cloud_points("relaxed escape lookahead")
+        if cloud is None:
+            return None
+        dx = target.x - current.x
+        dy = target.y - current.y
+        dist = math.hypot(dx, dy)
+        if dist <= 1.0e-6:
+            return None
+        ux = dx / dist
+        uy = dy / dist
+        allowed = min(max(0.2, lookahead), dist, max(0.2, self.velocity_escape_step))
+        start = (current.x, current.y, current.z)
+        end = (current.x + ux * allowed, current.y + uy * allowed, target.z)
+        if not self.tree_segment_clear(start, end):
+            return None
+        path_clearance = self.segment_clearance(start, end, cloud)
+        current_clearance = self.point_clearance(start, cloud)
+        end_clearance = self.point_clearance(end, cloud)
+        min_clearance = max(self.candidate_min_clearance, self.velocity_escape_min_clearance)
+        min_gain = max(0.0, self.velocity_escape_clearance_gain)
+        if path_clearance >= min_clearance and end_clearance >= current_clearance + min_gain:
+            rospy.logwarn_throttle(
+                1.0,
+                "Relaxed escape reference allowed: lookahead=%.2f clearance %.2f->%.2f path=%.2f",
+                allowed,
+                current_clearance,
+                end_clearance,
+                path_clearance,
+            )
+            return allowed
+        return None
+
+    def command_direct_continue(self, current, ref_z, ux, uy, yaw, speed, lookahead, reason):
+        continue_speed = max(0.0, 0.5 * speed)
+        rospy.logwarn_throttle(
+            1.0,
+            "Direct mode continuing forward after blocked retry: speed=%.2f reason=%s",
+            continue_speed,
+            reason,
+        )
+        if continue_speed <= 1.0e-6:
+            return self.command_direct_hold(current, ref_z, reason)
+        if self.direct_command_mode == "velocity":
+            req = self.make_direct_velocity_request(
+                ux * continue_speed, uy * continue_speed, 0.0, ref_z, yaw
+            )
+            return self.send_direct_velocity(req)
+        reference_distance = min(
+            max(0.1, lookahead),
+            max(self.reached_radius, continue_speed * max(0.2, self.direct_safety_time)),
+        )
+        req = self.make_direct_reference_request(
+            current,
+            current.x + ux * reference_distance,
+            current.y + uy * reference_distance,
+            ref_z,
+            yaw,
+        )
+        return self.send_direct_reference(req)
+
+    def command_direct_grace_continue(self, current, ref_z, ux, uy, yaw, speed, lookahead, reason):
+        safe = self.last_safe_direct_reference
+        if safe is not None:
+            ux = safe["ux"]
+            uy = safe["uy"]
+            yaw = safe["yaw"]
+            ref_z = safe["ref_z"]
+            lookahead = safe["lookahead"]
+            speed = safe["speed"]
+        min_safe_speed = min(max(0.0, self.direct_min_speed), max(0.0, self.direct_speed))
+        if lookahead < max(0.1, self.direct_path_min_lookahead):
+            speed = min_safe_speed
+        speed = max(0.0, speed)
+        rospy.logwarn_throttle(
+            1.0,
+            "Direct segment blocked in grace period; continuing last safe reference speed=%.2f reason=%s",
+            speed,
+            reason,
+        )
+        if speed <= 1.0e-6:
+            return self.command_direct_continue(
+                current, ref_z, ux, uy, yaw, min_safe_speed, lookahead, reason
+            )
+        if self.direct_command_mode == "velocity":
+            req = self.make_direct_velocity_request(ux * speed, uy * speed, 0.0, ref_z, yaw)
+            return self.send_direct_velocity(req)
+        reference_distance = min(
+            max(0.1, lookahead),
+            max(self.reached_radius, speed * max(0.2, self.direct_safety_time)),
+        )
+        req = self.make_direct_reference_request(
+            current,
+            current.x + ux * reference_distance,
+            current.y + uy * reference_distance,
+            ref_z,
+            yaw,
+        )
+        return self.send_direct_reference(req)
+
+    def remember_safe_direct_reference(self, ux, uy, yaw, ref_z, speed, lookahead):
+        self.last_safe_direct_reference = {
+            "ux": ux,
+            "uy": uy,
+            "yaw": yaw,
+            "ref_z": ref_z,
+            "speed": max(0.0, speed),
+            "lookahead": max(0.0, lookahead),
+        }
+
+    def filter_direct_reference_target(self, current, x, y, z, yaw):
+        now = rospy.Time.now()
+        target_x = x
+        target_y = y
+        target_z = z if math.isfinite(z) else current.z
+        target_yaw = yaw if math.isfinite(yaw) else 0.0
+
+        dx = target_x - current.x
+        dy = target_y - current.y
+        target_distance = math.hypot(dx, dy)
+        max_distance = max(0.1, self.max_direct_reference_distance)
+        if target_distance > max_distance:
+            scale = max_distance / target_distance
+            target_x = current.x + dx * scale
+            target_y = current.y + dy * scale
+            dx = target_x - current.x
+            dy = target_y - current.y
+            rospy.logwarn_throttle(
+                1.0,
+                "Clamping direct reference distance from %.2fm to %.2fm",
+                target_distance,
+                max_distance,
+            )
+
+        if self.final_goal is not None:
+            final = self.final_goal.pose.position
+            goal_dist = self.distance_xy(current, final)
+            if goal_dist > 1.0e-6:
+                ux = (final.x - current.x) / goal_dist
+                uy = (final.y - current.y) / goal_dist
+                forward = dx * ux + dy * uy
+                if forward < -self.max_direct_reference_backtrack:
+                    correction = (-self.max_direct_reference_backtrack) - forward
+                    target_x += ux * correction
+                    target_y += uy * correction
+                    rospy.logwarn_throttle(
+                        1.0,
+                        "Clamping direct reference backtrack from %.2fm to %.2fm",
+                        forward,
+                        -self.max_direct_reference_backtrack,
+                    )
+
+        base_x = current.x
+        base_y = current.y
+        base_z = current.z
+        base_yaw = target_yaw
+        if (
+            self.last_direct_reference_point is not None
+            and self.last_direct_reference_time is not None
+            and (now - self.last_direct_reference_time).to_sec() <= 1.0
+        ):
+            base_x, base_y, base_z = self.last_direct_reference_point
+            if self.last_direct_reference_heading is not None:
+                base_yaw = self.last_direct_reference_heading
+
+        max_step_xy = max(0.0, self.max_direct_reference_xy_step)
+        if max_step_xy > 1.0e-6:
+            step_dx = target_x - base_x
+            step_dy = target_y - base_y
+            step_dist = math.hypot(step_dx, step_dy)
+            if step_dist > max_step_xy:
+                scale = max_step_xy / step_dist
+                target_x = base_x + step_dx * scale
+                target_y = base_y + step_dy * scale
+                rospy.logwarn_throttle(
+                    1.0,
+                    "Limiting direct reference XY step from %.2fm to %.2fm",
+                    step_dist,
+                    max_step_xy,
+                )
+
+        max_step_z = max(0.0, self.max_direct_vertical_reference_step)
+        if max_step_z > 1.0e-6:
+            dz = target_z - base_z
+            if abs(dz) > max_step_z:
+                target_z = base_z + math.copysign(max_step_z, dz)
+
+        max_step_yaw = max(0.0, self.max_direct_reference_heading_step)
+        if max_step_yaw > 1.0e-6:
+            dyaw = self.wrap_angle(target_yaw - base_yaw)
+            if abs(dyaw) > max_step_yaw:
+                target_yaw = self.wrap_angle(base_yaw + math.copysign(max_step_yaw, dyaw))
+
+        return target_x, target_y, target_z, target_yaw
+
+    def make_direct_reference_request(self, current, x, y, z, yaw):
+        x, y, z, yaw = self.filter_direct_reference_target(current, x, y, z, yaw)
+        req = ReferenceStampedSrvRequest()
+        req.header.stamp = rospy.Time.now()
+        req.header.frame_id = self.world_frame
+        req.reference = Reference()
+        req.reference.position = Point(x, y, z)
+        req.reference.heading = yaw if math.isfinite(yaw) else 0.0
+        return req
+
+    def clamped_direct_reference_z(self, current, target_z):
+        if not math.isfinite(target_z):
+            return current.z
+        step = max(0.0, self.max_direct_vertical_reference_step)
+        if step <= 1.0e-6:
+            return target_z
+        dz = target_z - current.z
+        if abs(dz) <= step:
+            return target_z
+        return current.z + math.copysign(step, dz)
+
+    def send_direct_reference(self, req):
+        if not self.ensure_reference_proxy():
+            rospy.logwarn_throttle(1.0, "direct reference service not available")
+            return False
+        try:
+            resp = self.reference_proxy(req)
+            if not resp.success:
+                rospy.logwarn_throttle(1.0, "direct reference rejected: %s", resp.message)
+            else:
+                p = req.reference.position
+                self.last_direct_reference_point = (p.x, p.y, p.z)
+                self.last_direct_reference_heading = req.reference.heading
+                self.last_direct_reference_time = rospy.Time.now()
+            return bool(resp.success)
+        except rospy.ServiceException as exc:
+            rospy.logwarn_throttle(1.0, "direct reference call failed: %s", exc)
+            self.reference_proxy = None
+            return False
+
+    def make_direct_velocity_request(self, vx, vy, vz, altitude, yaw):
+        req = VelocityReferenceStampedSrvRequest()
+        req.reference.header.stamp = rospy.Time.now()
+        req.reference.header.frame_id = self.world_frame
+        req.reference.reference.velocity.x = vx
+        req.reference.reference.velocity.y = vy
+        req.reference.reference.velocity.z = vz
+        req.reference.reference.altitude = altitude
+        req.reference.reference.heading = yaw
+        req.reference.reference.heading_rate = 0.0
+        req.reference.reference.use_altitude = True
+        req.reference.reference.use_heading = True
+        req.reference.reference.use_heading_rate = False
+        return req
+
+    def send_direct_velocity(self, req):
+        if not self.ensure_velocity_tracker():
+            return False
+        if not self.ensure_velocity_proxy():
+            rospy.logwarn_throttle(1.0, "direct velocity service not available")
+            return False
+        try:
+            resp = self.velocity_proxy(req)
+            if not resp.success:
+                rospy.logwarn_throttle(1.0, "direct velocity rejected: %s", resp.message)
+            return bool(resp.success)
+        except rospy.ServiceException as exc:
+            rospy.logwarn_throttle(1.0, "direct velocity call failed: %s", exc)
+            self.velocity_proxy = None
+            return False
+
+    def has_recent_cloud(self, now=None):
+        if now is None:
+            now = rospy.Time.now()
+        with self.lock:
+            stamp = self.latest_cloud_stamp
+            has_points = self.latest_cloud_points is not None
+        if not has_points or stamp is None:
+            return False
+        if self.max_cloud_age <= 0.0:
+            return True
+        return (now - stamp).to_sec() <= self.max_cloud_age
+
+    def can_fallback_without_recent_cloud(self):
+        if not self.allow_tree_model_cloud_fallback:
+            return False
+        if not self.sim_tree_planner_enabled:
+            return False
+        with self.lock:
+            return bool(self.tree_positions)
+
+    def direct_reference_clear(self, start, end):
+        if not self.tree_segment_clear(start, end):
+            return False
+        with self.lock:
+            cloud = None if self.latest_cloud_points is None else list(self.latest_cloud_points)
+            stamp = self.latest_cloud_stamp
+            has_tree_model = bool(self.tree_positions)
+            header_lag = self.latest_cloud_header_lag
+        cloud_stale = (
+            cloud is not None
+            and stamp is not None
+            and self.max_cloud_age > 0.0
+            and (rospy.Time.now() - stamp).to_sec() > self.max_cloud_age
+        )
+        lag_stale = self.max_cloud_stamp_lag > 0.0 and header_lag > self.max_cloud_stamp_lag
+        if cloud is None or cloud_stale or lag_stale:
+            if (
+                self.allow_tree_model_cloud_fallback
+                and self.sim_tree_planner_enabled
+                and has_tree_model
+            ):
+                return True
+            return False
+        return self.segment_clearance(start, end, cloud) >= self.candidate_min_clearance
+
+    def clear_direct_lookahead(self, current, ref_z, ux, uy, requested_lookahead):
+        requested = max(0.1, requested_lookahead)
+        checks = [
+            requested,
+            requested * 0.75,
+            requested * 0.5,
+            requested * 0.33,
+            max(self.reached_radius, self.direct_min_speed * max(0.5, self.direct_safety_time)),
+        ]
+        start = (current.x, current.y, current.z)
+        last_checked = None
+        for distance in checks:
+            distance = max(0.1, min(requested, distance))
+            if last_checked is not None and abs(distance - last_checked) <= 1.0e-3:
+                continue
+            last_checked = distance
+            end = (current.x + ux * distance, current.y + uy * distance, ref_z)
+            if self.direct_reference_clear(start, end):
+                return distance
+        return None
+
+    def direct_reference_step(self, current, now):
+        if self.final_goal is None:
+            return
+        if not self.ensure_velocity_tracker():
+            self.command_direct_hold(current, self.planning_altitude(), "required MRS tracker unavailable")
+            return
+        if self.final_goal_reached(current):
+            self.request_direct_hover_once("mission goal reached")
+            return
+        ref_z = self.direct_altitude if math.isfinite(self.direct_altitude) else self.altitude
+        z_error = ref_z - current.z
+        preclimb_z = current.z
+        if self.active_goal is not None and math.isfinite(self.active_goal.pose.position.z):
+            preclimb_z = self.clamp_to_goal_altitude_band(
+                current,
+                self.final_goal,
+                self.active_goal.pose.position.z,
+            )
+        if self.direct_preclimb_enabled and current.z < preclimb_z - self.direct_preclimb_margin:
+            if self.direct_command_mode == "velocity":
+                req = self.make_direct_velocity_request(0.0, 0.0, 0.0, preclimb_z, 0.0)
+                sent = self.send_direct_velocity(req)
+            else:
+                req = self.make_direct_reference_request(current, current.x, current.y, preclimb_z, 0.0)
+                sent = self.send_direct_reference(req)
+            if sent:
+                self.direct_hover_requested = False
+                rospy.loginfo_throttle(
+                    1.0,
+                    "Direct mode preclimb: z=%.2f target_z=%.2f before horizontal speed",
+                    current.z,
+                    preclimb_z,
+                )
+            return
+        if self.direct_altitude_gate_enabled and abs(z_error) > self.direct_velocity_altitude_tolerance:
+            if self.direct_command_mode == "velocity":
+                req = self.make_direct_velocity_request(0.0, 0.0, 0.0, ref_z, 0.0)
+                sent = self.send_direct_velocity(req)
+            else:
+                req = self.make_direct_reference_request(current, current.x, current.y, ref_z, 0.0)
+                sent = self.send_direct_reference(req)
+            if sent:
+                self.direct_hover_requested = False
+                rospy.logwarn_throttle(
+                    1.0,
+                    "Direct mode altitude gate: z=%.2f target_z=%.2f, holding horizontal speed",
+                    current.z,
+                    ref_z,
+                )
+            return
+
+        self.update_progress(current, now)
+        max_speed = max(0.0, self.current_direct_speed_limit(now))
+        path_lookahead = max(
+            self.direct_safety_horizon,
+            max_speed * max(0.0, self.direct_safety_time),
+        )
+        needs_goal = self.active_goal is None or self.active_goal_reached(current)
+        if needs_goal and self.direct_replan_due(now):
+            if self.near_mission_start(current):
+                startup_goal = self.choose_next_goal(current, now, force_bypass=True)
+                if startup_goal is not None:
+                    self.reset_active_goal(startup_goal, now)
+                    self.remember_direct_replan(now)
+                    needs_goal = False
+            if needs_goal:
+                path_goal = self.direct_path_goal(current, path_lookahead)
+                if path_goal is not None:
+                    self.reset_active_goal(path_goal, now)
+                self.remember_direct_replan(now)
+
+        force_bypass = False
+        if self.bridge_blocked:
+            if self.bridge_blocked_since is None:
+                self.bridge_blocked_since = now
+            blocked_age = (now - self.bridge_blocked_since).to_sec()
+            if blocked_age >= max(0.0, self.blocked_grace_period):
+                self.bridge_blocked = False
+                self.bridge_blocked_since = None
+                self.remember_rejected_goal(self.active_goal, now)
+                force_bypass = True
+            else:
+                rospy.logwarn_throttle(
+                    1.0,
+                    "Bridge blocked signal in %.2fs grace period; keeping current direct reference",
+                    max(0.0, self.blocked_grace_period) - blocked_age,
+                )
+        stalled = self.progress_stalled(now)
+        if stalled:
+            rospy.logwarn_throttle(
+                1.0,
+                "Active local path timed out after %.1fs; rejecting and replanning",
+                self.progress_timeout,
+            )
+            self.remember_rejected_goal(self.active_goal, now)
+            self.active_goal = None
+            force_bypass = True
+        if self.active_goal_reached(current) or force_bypass:
+            goal = self.choose_next_goal(current, now, force_bypass=force_bypass)
+            self.remember_direct_replan(now)
+            if goal is None:
+                self.active_goal = None
+                hold_z = current.z if math.isfinite(current.z) else ref_z
+                if self.command_relaxed_escape_reference(current, hold_z, "no safe local goal"):
+                    return
+                if self.command_velocity_escape(current, hold_z, "no safe local goal"):
+                    return
+                self.command_direct_hold(current, hold_z, "no safe local goal")
+                return
+            self.reset_active_goal(goal, now)
+
+        sent = False
+        for attempt in range(2):
+            target = (
+                self.active_goal.pose.position
+                if self.active_goal is not None
+                else self.final_goal.pose.position
+            )
+            target_ref_z = (
+                target.z
+                if math.isfinite(target.z)
+                else ref_z
+            )
+            target_ref_z = self.clamp_to_goal_altitude_band(
+                current,
+                self.final_goal,
+                target_ref_z,
+            )
+            if (
+                self.direct_goal_altitude_gate_enabled
+                and self.active_goal is not None
+                and abs(target_ref_z - current.z) > self.direct_goal_altitude_gate_tolerance
+                and math.hypot(target.x - current.x, target.y - current.y)
+                <= max(0.1, self.direct_goal_altitude_gate_xy_radius)
+            ):
+                yaw = self.yaw_to_goal(current, target)
+                if self.direct_command_mode == "velocity":
+                    req = self.make_direct_velocity_request(0.0, 0.0, 0.0, target_ref_z, yaw)
+                    sent = self.send_direct_velocity(req)
+                else:
+                    req = self.make_direct_reference_request(current, current.x, current.y, target_ref_z, yaw)
+                    sent = self.send_direct_reference(req)
+                if sent:
+                    self.direct_hover_requested = False
+                    rospy.logwarn_throttle(
+                        1.0,
+                        "Holding horizontal motion until target corridor altitude is reached: z=%.2f target_z=%.2f",
+                        current.z,
+                        target_ref_z,
+                    )
+                return
+            target_ref_z = self.clamped_direct_reference_z(current, target_ref_z)
+            dx = target.x - current.x
+            dy = target.y - current.y
+            dist = math.hypot(dx, dy)
+            if dist <= 1.0e-6:
+                return
+            ux = dx / dist
+            uy = dy / dist
+            brake_accel = max(0.1, self.direct_brake_accel)
+            distance_limited_speed = math.sqrt(
+                max(0.0, 2.0 * brake_accel * max(0.0, dist - 0.5))
+            )
+            speed = min(max_speed, distance_limited_speed)
+            if speed < self.direct_min_speed and dist > self.reached_radius:
+                speed = min(self.direct_min_speed, max_speed)
+            safety_horizon = max(
+                self.direct_lookahead,
+                self.direct_safety_horizon,
+                speed * max(0.0, self.direct_safety_time),
+            )
+            lookahead = min(max(safety_horizon, 0.1), dist)
+            yaw = math.atan2(uy, ux)
+
+            clear_lookahead = self.clear_direct_lookahead(
+                current, target_ref_z, ux, uy, lookahead
+            )
+            if clear_lookahead is None:
+                clear_lookahead = self.relaxed_escape_lookahead(current, target, lookahead)
+            if clear_lookahead is None:
+                if not self.has_recent_cloud(now) and not self.can_fallback_without_recent_cloud():
+                    self.direct_blocked_since = None
+                    self.active_goal = None
+                    hold_z = current.z if math.isfinite(current.z) else ref_z
+                    self.command_direct_hold(
+                        current,
+                        hold_z,
+                        "no recent obstacle cloud; holding instead of blind forward command",
+                    )
+                    return
+                if not self.has_recent_cloud(now):
+                    rospy.logwarn_throttle(
+                        1.0,
+                        "No recent obstacle cloud; continuing with tree-model fallback for local replanning",
+                    )
+                if self.direct_blocked_since is None:
+                    self.direct_blocked_since = now
+                blocked_age = (now - self.direct_blocked_since).to_sec()
+                grace = max(0.0, self.direct_blocked_grace_period)
+                if blocked_age < grace:
+                    rospy.logwarn_throttle(
+                        1.0,
+                        "Direct reference segment blocked; confirming for %.2fs before replanning",
+                        grace - blocked_age,
+                    )
+                    sent = self.command_direct_grace_continue(
+                        current,
+                        target_ref_z,
+                        ux,
+                        uy,
+                        yaw,
+                        speed,
+                        lookahead,
+                        "direct blocked grace period",
+                    )
+                    if sent:
+                        self.direct_hover_requested = False
+                    return
+                self.remember_rejected_goal(self.active_goal, now)
+                self.active_goal = None
+                self.direct_blocked_since = None
+                if attempt == 0:
+                    goal = self.choose_next_goal(current, now, force_bypass=True)
+                    self.remember_direct_replan(now)
+                    if goal is not None:
+                        self.reset_active_goal(goal, now)
+                        rospy.logwarn_throttle(
+                            1.0,
+                            "Direct reference segment blocked; replanning local goal without hover",
+                        )
+                        continue
+                if self.command_velocity_escape(
+                    current,
+                    current.z if math.isfinite(current.z) else ref_z,
+                    "direct reference segment blocked and no safe replanned goal",
+                ):
+                    return
+                if self.command_relaxed_escape_reference(
+                    current,
+                    current.z if math.isfinite(current.z) else ref_z,
+                    "direct reference segment blocked and no safe replanned goal",
+                ):
+                    return
+                hold_z = current.z if math.isfinite(current.z) else ref_z
+                self.command_direct_hold(
+                    current,
+                    hold_z,
+                    "direct reference segment blocked and no safe replanned goal",
+                )
+                return
+            self.direct_blocked_since = None
+            if clear_lookahead < lookahead:
+                lookahead = clear_lookahead
+                if self.direct_safety_time > 1.0e-6:
+                    speed = min(speed, lookahead / self.direct_safety_time)
+                rospy.logwarn_throttle(
+                    1.0,
+                    "Direct reference shortened to %.2fm by obstacle check; speed=%.2f",
+                    lookahead,
+                    speed,
+                )
+            ref_x = current.x + ux * lookahead
+            ref_y = current.y + uy * lookahead
+
+            if self.direct_command_mode == "velocity":
+                req = self.make_direct_velocity_request(
+                    ux * speed, uy * speed, 0.0, target_ref_z, yaw
+                )
+                sent = self.send_direct_velocity(req)
+            else:
+                req = self.make_direct_reference_request(current, ref_x, ref_y, target_ref_z, yaw)
+                sent = self.send_direct_reference(req)
+            if sent:
+                self.direct_hover_requested = False
+                self.remember_safe_direct_reference(
+                    ux,
+                    uy,
+                    yaw,
+                    target_ref_z,
+                    speed,
+                    lookahead,
+                )
+                rospy.loginfo_throttle(
+                    1.0,
+                    "Direct %s command: speed=%.2f ref=%.2f %.2f %.2f toward %.2f %.2f",
+                    self.direct_command_mode,
+                    speed,
+                    ref_x,
+                    ref_y,
+                    target_ref_z,
+                    target.x,
+                    target.y,
+                )
+            break
+
+    def current_direct_speed_limit(self, now):
+        target = max(0.0, self.direct_speed)
+        floor = max(0.0, min(self.direct_min_speed, target))
+        if (
+            self.mission_start_time is None
+            or self.direct_speed_ramp_time <= 1.0e-6
+            or target <= floor
+        ):
+            return target
+        elapsed = max(0.0, (now - self.mission_start_time).to_sec())
+        ratio = min(1.0, elapsed / self.direct_speed_ramp_time)
+        return floor + (target - floor) * ratio
+
+    def reset_direct_mission_timing(self, now):
+        self.mission_start_time = now
+
+    def odom_callback(self, msg):
+        with self.lock:
+            self.latest_odom = msg
+
+    def model_states_callback(self, msg):
+        trees = []
+        for name, pose in zip(msg.name, msg.pose):
+            if name.startswith(self.tree_model_prefix):
+                trees.append((pose.position.x, pose.position.y))
+        with self.lock:
+            self.tree_positions = trees
+
+    def cloud_callback(self, msg):
+        cloud_frame = msg.header.frame_id
+        receipt_time = rospy.Time.now()
+        if not cloud_frame:
+            with self.lock:
+                self.latest_cloud_points = None
+                self.latest_cloud_stamp = None
+                self.latest_cloud_header_lag = 0.0
+            return
+        transform_time = msg.header.stamp
+        header_lag = 0.0
+        if self.max_cloud_age > 0.0 and msg.header.stamp:
+            age = (receipt_time - msg.header.stamp).to_sec()
+            header_lag = max(0.0, age)
+            if age > self.max_cloud_age:
+                rospy.logwarn_throttle(
+                    1.0,
+                    "Mission cloud stamp lagging by %.2fs > %.2fs; accepting by receipt time",
+                    age,
+                    self.max_cloud_age,
+                )
+                transform_time = rospy.Time(0)
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.world_frame,
+                cloud_frame,
+                transform_time,
+                rospy.Duration(0.05),
+            )
+        except (
+            tf2_ros.LookupException,
+            tf2_ros.ConnectivityException,
+            tf2_ros.ExtrapolationException,
+        ) as exc:
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    self.world_frame,
+                    cloud_frame,
+                    rospy.Time(0),
+                    rospy.Duration(0.05),
+                )
+                rospy.logwarn_throttle(
+                    2.0,
+                    "Mission cloud TF at stamp unavailable (%s -> %s): %s; using latest TF",
+                    cloud_frame,
+                    self.world_frame,
+                    exc,
+                )
+            except (
+                tf2_ros.LookupException,
+                tf2_ros.ConnectivityException,
+                tf2_ros.ExtrapolationException,
+            ) as latest_exc:
+                rospy.logwarn_throttle(
+                    2.0,
+                    "Mission cloud TF %s -> %s failed: %s",
+                    cloud_frame,
+                    self.world_frame,
+                    latest_exc,
+                )
+                with self.lock:
+                    self.latest_cloud_points = None
+                    self.latest_cloud_stamp = None
+                    self.latest_cloud_header_lag = 0.0
+                return
+        # Ouster filter bundles scans by row, so naive truncation to the
+        # first max_cloud_points collapses the field of view to a single
+        # elevation stripe that usually misses the obstacles around the
+        # flight altitude. Uniformly decimate instead so every direction
+        # and elevation is represented within the point budget.
+        total_points = msg.width * msg.height if msg.width and msg.height else 0
+        limit = max(1, self.max_cloud_points)
+        if total_points > limit:
+            stride = max(1, total_points // limit)
+        else:
+            stride = 1
+        self_r2 = self.min_self_radius * self.min_self_radius
+        points = []
+        for idx, point in enumerate(pc2.read_points(msg, field_names=("x", "y", "z"), skip_nans=True)):
+            if stride > 1 and (idx % stride) != 0:
+                continue
+            if len(points) >= limit:
+                break
+            x, y, z = point[:3]
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                continue
+            if self_r2 > 0.0 and (x * x + y * y + z * z) < self_r2:
+                continue
+            points.append(self.transform_point((float(x), float(y), float(z)), transform))
+        with self.lock:
+            self.latest_cloud_points = points
+            self.latest_cloud_stamp = receipt_time
+            self.latest_cloud_header_lag = header_lag
+
+    def blocked_callback(self, msg):
+        with self.lock:
+            if msg.data:
+                self.bridge_blocked = True
+                if self.bridge_blocked_since is None:
+                    self.bridge_blocked_since = rospy.Time.now()
+            else:
+                self.bridge_blocked = False
+                self.bridge_blocked_since = None
+
+    def goal_callback(self, msg):
+        if msg.header.stamp and msg.header.stamp > rospy.Time.now() + rospy.Duration(1.0):
+            rospy.logwarn_throttle(2.0, "Ignoring stale latched mission goal from a future sim time")
+            return
+        now = rospy.Time.now()
+        with self.lock:
+            if self.is_duplicate_mission_goal(msg, now):
+                rospy.loginfo_throttle(2.0, "Ignoring duplicate mission goal")
+                return
+            mission_was_idle = self.final_goal is None
+            self.final_goal = msg
+            if not math.isfinite(self.final_goal.pose.position.z):
+                self.final_goal.pose.position.z = self.planning_altitude()
+            self.active_goal = None
+            self.active_goal_time = None
+            self.last_publish_time = None
+            self.best_active_distance = float("inf")
+            self.last_progress_time = now
+            self.last_direct_replan_time = None
+            self.bypass_index = 0
+            self.last_bypass_time = None
+            self.bridge_blocked = False
+            self.bridge_blocked_since = None
+            self.last_mission_goal_time = now
+            if mission_was_idle:
+                self.reset_direct_mission_timing(now)
+            self.direct_hover_requested = False
+            self.direct_blocked_since = None
+            self.last_direct_reference_point = None
+            self.last_direct_reference_heading = None
+            self.last_direct_reference_time = None
+            self.rejected_goals = []
+            if mission_was_idle and self.latest_odom is not None:
+                start = self.latest_odom.pose.pose.position
+                self.mission_start_position = Point(start.x, start.y, start.z)
+            elif mission_was_idle:
+                self.mission_start_position = None
+            p = self.final_goal.pose.position
+            rospy.loginfo("Received mission goal: %.2f %.2f %.2f", p.x, p.y, p.z)
+
+    def spin_once(self, now):
+        with self.lock:
+            odom = self.latest_odom
+            if odom is None or self.final_goal is None:
+                return
+            current = odom.pose.pose.position
+            if self.direct_reference_enabled:
+                self.direct_reference_step(current, now)
+                return
+            if not self.local_replanning_enabled:
+                self.update_progress(current, now)
+                if self.final_goal_reached(current):
+                    rospy.loginfo_throttle(2.0, "Mission goal reached")
+                    return
+                if self.bridge_blocked:
+                    if self.bridge_blocked_since is None:
+                        self.bridge_blocked_since = now
+                    blocked_age = (now - self.bridge_blocked_since).to_sec()
+                    if blocked_age >= max(0.0, self.blocked_grace_period):
+                        self.request_direct_hover_once("SUPER trajectory blocked")
+                    else:
+                        rospy.logwarn_throttle(
+                            1.0,
+                            "Bridge blocked signal in %.2fs grace period; monitoring SUPER trajectory",
+                            max(0.0, self.blocked_grace_period) - blocked_age,
+                        )
+                    return
+                self.publish_super_goal(now)
+                return
+            self.update_progress(current, now)
+            force_bypass = False
+            if self.bridge_blocked:
+                if self.bridge_blocked_since is None:
+                    self.bridge_blocked_since = now
+                blocked_age = (now - self.bridge_blocked_since).to_sec()
+                if blocked_age >= max(0.0, self.blocked_grace_period):
+                    self.bridge_blocked = False
+                    self.bridge_blocked_since = None
+                    self.remember_rejected_goal(self.active_goal, now)
+                    if (
+                        self.last_bypass_time is None
+                        or (now - self.last_bypass_time).to_sec() >= self.blocked_replan_period
+                    ):
+                        force_bypass = True
+                else:
+                    rospy.logwarn_throttle(
+                        1.0,
+                        "Bridge blocked signal in %.2fs grace period; keeping current local goal",
+                        max(0.0, self.blocked_grace_period) - blocked_age,
+                    )
+            stalled = self.progress_stalled(now)
+            if stalled:
+                rospy.logwarn_throttle(
+                    1.0,
+                    "Active local path timed out after %.1fs; rejecting and replanning",
+                    self.progress_timeout,
+                )
+                self.remember_rejected_goal(self.active_goal, now)
+                self.active_goal = None
+                force_bypass = True
+            if self.active_goal_reached(current) or force_bypass:
+                goal = self.choose_next_goal(current, now, force_bypass=force_bypass)
+                if goal is None:
+                    self.active_goal = None
+                    return
+                self.reset_active_goal(goal, now)
+            self.publish_active_goal(now)
+
+    def spin(self):
+        rate_hz = self.direct_rate_hz if self.direct_reference_enabled else 5.0
+        rate = rospy.Rate(max(1.0, rate_hz))
+        while not rospy.is_shutdown():
+            self.spin_once(rospy.Time.now())
+            rate.sleep()
+
+
+if __name__ == "__main__":
+    rospy.init_node("super_mrs_mission_manager_node")
+    SuperMrsMissionManager().spin()
